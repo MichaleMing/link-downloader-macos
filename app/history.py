@@ -4,35 +4,40 @@
 - downloads 下载记录：下载好的视频。用于「已下载过」提示、侧边栏「最近下载」和视频分区。
 - parses 解析记录：解析过的链接（视频和网盘分享都记），同一个视频 / 分享只留一条，再解析时更新。
   用于「历史记录」页和网盘分区——网盘下载下来的文件常常会被移走、解压，所以网盘只记分享链接，点一下重新解析。
-分区分两大类：视频分区（B站 / X / YouTube / 抖音 / 快手 + 自建）放下载好的视频；
-网盘分区（百度网盘 / 夸克网盘 / 123云盘 / Mega + 自建）放网盘分享的解析记录。都按平台自动归入，可以移到同一类的其它分区。
+分区分两大类：视频分区（B站 / X / YouTube / 抖音 / 快手 / 视频号 + 自建）放下载好的视频；
+网盘分区（百度网盘 / 夸克网盘 / 123云盘 / Mega / PikPak… + 自建）放网盘分享的解析记录。都按平台自动归入，可以移到同一类的其它分区。
 重命名：只改软件里显示的名字（custom_title），不动文件本身。
 pan_batches：网盘下载的批次（一批对应网盘引擎里的多个任务），给「下载」页用。
 """
+import hashlib
 import json
 import os
 import sqlite3
 import threading
 import time
 
+from . import details
 from .config import DATA
 
 DB_PATH = os.path.join(DATA, 'history.db')
-SCHEMA = 7
+SCHEMA = 10
 VIDEO, PAN = 'video', 'pan'
 
 # 内置分区：(平台键, 名称, 图标, 类别)；记录里的平台名 → 平台键
 BUILTIN_SECTIONS = [('bilibili', 'B站', 'brand_bilibili', VIDEO), ('x', 'X', 'brand_x', VIDEO),
                     ('youtube', 'YouTube', 'brand_youtube', VIDEO), ('douyin', '抖音', 'brand_douyin', VIDEO),
                     ('kuaishou', '快手', 'brand_kuaishou', VIDEO),
+                    ('channels', '视频号', 'brand_channels', VIDEO),         # 9：微信视频号（2.8.0）
                     ('baidu', '百度网盘', 'brand_baidupan', PAN), ('quark', '夸克网盘', 'brand_quark', PAN),
                     ('pan123', '123云盘', 'brand_123pan', PAN), ('mega', 'Mega', 'brand_mega', PAN),
                     ('pikpak', 'PikPak', 'cloud', PAN),
                     ('telegram', 'Telegram', 'brand_telegram', PAN),       # 5：Telegram 频道（2.6.0）
-                    ('torrent', 'BT 种子', 'magnet', PAN)]                    # 6：磁力链接 / BT 种子（2.7.0）
+                    ('torrent', 'BT 种子', 'magnet', PAN),                    # 6：磁力链接 / BT 种子（2.7.0）
+                    ('pikpak', 'PikPak', 'brand_pikpak', PAN)]               # 7：PikPak 分享（2.8.0）
 PLATFORM_KEYS = {'B站': 'bilibili', 'B站番剧': 'bilibili', 'X': 'x', 'YouTube': 'youtube', '抖音': 'douyin', '快手': 'kuaishou',
-                 '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega', 'PikPak': 'pikpak', 'Telegram': 'telegram',
-                 'BT 种子': 'torrent'}
+                 '视频号': 'channels',
+                 '百度网盘': 'baidu', '夸克网盘': 'quark', '123云盘': 'pan123', 'Mega': 'mega', 'Telegram': 'telegram',
+                 'BT 种子': 'torrent', 'PikPak': 'pikpak'}
 
 _COLS = ('id', 'title', 'platform', 'uploader', 'url', 'quality', 'filepath', 'size', 'ts', 'section_id', 'orig_title',
          'kind', 'count')
@@ -46,9 +51,20 @@ def like_arg(search):
     return '%' + search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
 
 
+def _web_key(old, url):
+    # 通用网页的 id 常常只是文件名。保留页内作品编号，另按来源区分路径和查询参数。
+    # 不把可能带临时凭据的网址明文复制到任务键里。
+    return 'web-v1:' + hashlib.sha256(json.dumps([old, url]).encode()).hexdigest()
+
+
 def video_key(info):
-    """同一个视频在不同链接（短链、带参数的分享链接）下也得到同一个键。"""
-    return f'{info.get("extractor_key") or info.get("extractor") or ""}:{info.get("id") or info.get("webpage_url")}'
+    """有平台作品编号的站点沿用原键，不受短链、分享参数影响。"""
+    extractor = info.get('extractor_key') or info.get('extractor') or ''
+    url = info.get('webpage_url')
+    key = f'{extractor}:{info.get("id") or url}'
+    if extractor in ('Generic', 'generic') and url:
+        return _web_key(key, url)
+    return key
 
 
 class History:
@@ -66,10 +82,13 @@ class History:
     def _migrate(self):
         ver = self.conn.execute('PRAGMA user_version').fetchone()[0]
         if ver >= SCHEMA:
+            # 回退到旧版后再升级，旧程序仍可能在版本 10 的库里写入 Generic 键。
+            if ver == SCHEMA:
+                self._upgrade_web_keys()
             return
         cols = {r[1] for r in self.conn.execute('PRAGMA table_info(downloads)')}
         for col, typ in (('section_id', 'INTEGER'), ('custom_title', 'TEXT'), ('kind', "TEXT DEFAULT 'video'"),
-                         ('count', 'INTEGER DEFAULT 0')):
+                         ('count', 'INTEGER DEFAULT 0'), ('meta', 'TEXT')):     # 8：meta 详细信息（app/details.py，2.8.0）
             if col not in cols:
                 self.conn.execute(f'ALTER TABLE downloads ADD COLUMN {col} {typ}')
         self.conn.execute('''CREATE TABLE IF NOT EXISTS sections (
@@ -106,9 +125,23 @@ class History:
                                   'size, ts, custom_title, section_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                                   (PAN, vkey, title, plat, '', url, '', count or 0, size or 0, ts, custom, sec))
             self.conn.execute("DELETE FROM downloads WHERE kind='pan'")
+        self._upgrade_web_keys()
         self.conn.execute(f'PRAGMA user_version={SCHEMA}')
 
-    # ------------------------------------------------------------ 记录
+    def _upgrade_web_keys(self):
+        """用两个前缀走索引，只处理有明确来源的旧记录，保留原行、改名和分区。"""
+        for table, col in (('downloads', 'vkey'), ('parses', 'pkey')):
+            rows = self.conn.execute(
+                f"SELECT id, {col}, url FROM {table} WHERE ({col} GLOB 'Generic:*' OR {col} GLOB 'generic:*') "
+                "AND url <> ''").fetchall()
+            for rid, key, url in rows:
+                new = _web_key(key, url)
+                update = f'UPDATE OR IGNORE {table} SET {col}=? WHERE id=? AND {col}=? AND url=?'
+                changed = self.conn.execute(update, (new, rid, key, url)).rowcount
+                if not changed and table == 'parses':
+                    # 同一来源已被新旧两版分别改名或分区。两行都留，释放旧键给旧版的下一条。
+                    self.conn.execute(update, (f'{new}:legacy:{rid}', rid, key, url))
+
     def add(self, task):
         v = task.video
         size = 0
@@ -119,11 +152,14 @@ class History:
         except OSError:
             pass
         count = len(v.info.get('vd_gallery') or []) if task.option.kind == 'gallery' else 0
-        self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
-                        task.tag, task.filepath, size, count=count)
+        meta = details.collect(v.info, task.option)
+        if getattr(task, 'outputs', None) is not None:
+            meta['outputs'] = task.outputs
+        return self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
+                               task.tag, task.filepath, size, count=count, meta=meta)
 
-    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0):
-        """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。
+    def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0, meta=None):
+        """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。meta：详细信息（details.collect）。
         同一个视频 / 分享之前放进过哪个分区、改过名字，新记录沿用；否则按平台放进内置分区。"""
         with self._lock:
             prev = self.conn.execute('SELECT section_id, custom_title FROM downloads WHERE vkey=? ORDER BY ts DESC LIMIT 1',
@@ -136,10 +172,21 @@ class History:
             self.conn.execute('DELETE FROM downloads WHERE vkey=? AND quality=?', (vkey, quality))
             cur = self.conn.execute(
                 'INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, size, ts, section_id, '
-                'custom_title, kind, count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count))
+                'custom_title, kind, count, meta) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                (vkey, title, platform, uploader, url, quality, filepath, size, time.time(), section, custom, kind, count,
+                 details.dumps(meta)))
             self.conn.commit()
             return cur.lastrowid
+
+    def details(self, row_ids):
+        """这些记录的详细信息：{记录 ID: {…}}（见 details.collect；旧版本下载的是空的）。列表里不带它：简介可能很长。"""
+        ids = [int(i) for i in row_ids]
+        out = {}
+        with self._lock:
+            for k in range(0, len(ids), 500):           # SQLite 一条语句里的参数有上限
+                part = ids[k:k + 500]
+                out.update(self.conn.execute(f'SELECT id, meta FROM downloads WHERE id IN ({",".join("?" * len(part))})', part).fetchall())
+        return {i: details.loads(m) for i, m in out.items()}
 
     def update_record(self, row_id, **fields):
         """改一条记录（网盘批次继续下完更多文件时更新文件数、大小）。记录已被删掉时返回 False。"""
@@ -200,6 +247,14 @@ class History:
         with self._lock:
             rows = self.conn.execute(sql, args).fetchall()
         return [dict(zip(_COLS, r)) for r in rows]
+
+    def record(self, row_id):
+        """按 ID 取一条下载记录，没有返回 None"""
+        with self._lock:
+            r = self.conn.execute("SELECT id, COALESCE(NULLIF(custom_title, ''), title), platform, uploader, url, quality, filepath, size, "
+                                  "ts, section_id, title, COALESCE(kind, 'video'), COALESCE(count, 0) FROM downloads WHERE id=?",
+                                  (int(row_id),)).fetchone()
+        return dict(zip(_COLS, r)) if r else None
 
     def count(self, section=None, kind=None):
         sql, args = 'SELECT COUNT(*) FROM downloads', []
@@ -314,6 +369,13 @@ class History:
             self.conn.commit()
             return rid
 
+    def video_source(self, *, key=None, row_id=None):
+        """任务恢复只引用已有的视频解析记录。记录被清掉时不再找回原链接。"""
+        field, value = ('pkey', key) if key is not None else ('id', row_id)
+        with self._lock:
+            return self.conn.execute(
+                f"SELECT id, pkey, url FROM parses WHERE kind='video' AND {field}=?", (value,)).fetchone()
+
     def parses(self, search='', limit=500, kind=None, section=None):
         """解析记录（最近的在前）。title 是显示用的名字，orig_title 是原标题。section：None = 不限，0 = 不在分区里的。"""
         sql = ("SELECT id, kind, pkey, COALESCE(NULLIF(custom_title, ''), title), title, platform, uploader, url, info, "
@@ -406,7 +468,7 @@ class History:
 
     def update_batch(self, batch_id, **fields):
         allowed = {k: (json.dumps(list(v)) if k == 'task_ids' else v) for k, v in fields.items()
-                   if k in ('state', 'record_id', 'task_ids', 'title')}
+                   if k in ('state', 'record_id', 'task_ids', 'title', 'share_id', 'url', 'save_dir')}
         if allowed:
             with self._lock:
                 self.conn.execute(f'UPDATE pan_batches SET {", ".join(k + "=?" for k in allowed)} WHERE id=?',

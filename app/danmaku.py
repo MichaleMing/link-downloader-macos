@@ -2,12 +2,13 @@
 
 生成的 .ass 与视频同名放在一起，PotPlayer、MPC-HC、VLC、mpv 等播放器会自动加载，离线观看也有弹幕。
 """
+from .platform_tools import executable_name
 import re
 import xml.etree.ElementTree as ET
 
 SCROLL_SECONDS = 8.0      # 滚动弹幕从右到左用时
 FIXED_SECONDS = 4.0       # 顶部/底部弹幕停留时间
-SCROLL_AREA = 0.75        # 滚动弹幕只占屏幕上方 3/4，留出字幕区域
+AREA = 75                 # 弹幕显示范围：画面高度的百分之几。默认 3/4，留出下面的字幕区域（设置里可以改）
 OPACITY = 0.82
 
 
@@ -53,7 +54,7 @@ def parse_xml(data):
     return items
 
 
-def to_ass(items, width=1920, height=1080, font='Microsoft YaHei', base_size=None):
+def to_ass(items, width=1920, height=1080, font='Microsoft YaHei', base_size=None, area=AREA):
     width, height = int(width or 1920), int(height or 1080)
     base = base_size or _base_size(width, height)
     alpha = f'{round((1 - OPACITY) * 255):02X}'
@@ -74,7 +75,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     row_h = base + 6
     lines = []
-    for t, kind, fs, color, raw, w, row in _place(items, width, height, base):
+    for t, kind, fs, color, raw, w, row in _place(items, width, height, base, area):
         text = _escape(raw)
         color_tag = '' if color == 0xFFFFFF else \
             f'\\c&H{color & 0xFF:02X}{(color >> 8) & 0xFF:02X}{(color >> 16) & 0xFF:02X}&'
@@ -101,15 +102,16 @@ def _base_size(width, height):
     return round(min(width, height) / 1080 * 46)
 
 
-def _place(items, width, height, base):
-    """给每条弹幕分配轨道（自动避让、满屏丢弃）。to_ass 和手机端的 layout 共用这套规则。
+def _place(items, width, height, base, area=AREA):
+    """给每条弹幕分配轨道（自动避让、放不下的丢弃）。to_ass 和手机端的 layout 共用这套规则。
 
+    area：显示范围（画面高度的百分之几）。滚动、顶部弹幕只在上面这么大的范围里；底部弹幕还从最下面往上排，行数和顶部的一样多。
+    默认的 3/4 只管滚动弹幕，顶部、底部的不限（一直是这样：它们很少能堆到那么高）；选得更小才一起限制。
     产出 (出现时间, 类型, 字号, 颜色, 原文, 估算宽度, 行号)；类型：scroll / rscroll(逆向) / top / bottom
     """
-    row_h = base + 6
-    scroll_rows = max(1, int(height * SCROLL_AREA // row_h))
-    fixed_rows = max(1, int(height // row_h))
-    scroll_lane = [None] * scroll_rows       # (开始时间, 宽度, 速度)
+    rows = max(1, int(height * area / 100 // (base + 6)))
+    fixed_rows = rows if area < AREA else max(1, int(height // (base + 6)))
+    scroll_lane = [None] * rows              # (开始时间, 宽度, 速度)
     top_lane = [0.0] * fixed_rows            # 占用到的时间
     bottom_lane = [0.0] * fixed_rows
     for t, mode, size, color, raw in items:
@@ -119,7 +121,7 @@ def _place(items, width, height, base):
             lane = top_lane if mode == 5 else bottom_lane
             row = next((i for i, busy in enumerate(lane) if busy <= t), None)
             if row is None:
-                continue                     # 满屏时丢弃，避免糊成一片
+                continue                     # 放不下的丢弃，避免糊成一片
             lane[row] = t + FIXED_SECONDS
             yield t, ('top' if mode == 5 else 'bottom'), fs, color, raw, w, row
             continue
@@ -141,7 +143,7 @@ def _place(items, width, height, base):
         yield t, ('rscroll' if mode == 6 else 'scroll'), fs, color, raw, w, row
 
 
-def layout(xml_data, video_width, video_height):
+def layout(xml_data, video_width, video_height, area=AREA):
     """手机端烧录弹幕用：排好位置的弹幕（坐标基于 canvas 画布，绘制时再按视频实际大小缩放）。
 
     items 每项：[出现时间, 类型(0 滚动 1 逆向 2 顶部 3 底部), 字号, 颜色, 估算宽度, 行号, 文本]
@@ -150,19 +152,19 @@ def layout(xml_data, video_width, video_height):
     base = _base_size(width, height)
     kinds = {'scroll': 0, 'rscroll': 1, 'top': 2, 'bottom': 3}
     placed = [[round(t, 3), kinds[k], fs, color, round(w, 1), row, raw]
-              for t, k, fs, color, raw, w, row in _place(parse_xml(xml_data), width, height, base)]
+              for t, k, fs, color, raw, w, row in _place(parse_xml(xml_data), width, height, base, area)]
     return {'canvas': [width, height], 'base': base, 'row_h': base + 6, 'scroll_seconds': SCROLL_SECONDS,
             'fixed_seconds': FIXED_SECONDS, 'opacity': OPACITY, 'items': placed}
 
 
-def convert_file(xml_path, ass_path, width=1920, height=1080, section=None):
+def convert_file(xml_path, ass_path, width=1920, height=1080, section=None, area=AREA):
     with open(xml_path, 'rb') as f:
         items = parse_xml(f.read())
     if section:   # 片段：只保留这段时间内的弹幕，并把时间平移到从 0 开始
         start, end = section
         items = [(t - start, *rest) for t, *rest in items if start <= t < end]
     with open(ass_path, 'w', encoding='utf-8-sig') as f:
-        f.write(to_ass(items, *canvas_size(width, height)))
+        f.write(to_ass(items, *canvas_size(width, height), area=area))
     return len(items)
 
 
@@ -205,11 +207,6 @@ def canvas_size(width, height):
 import os            # noqa: E402
 import shutil        # noqa: E402
 import subprocess    # noqa: E402
-import tempfile      # noqa: E402
-import threading     # noqa: E402
-import time          # noqa: E402
-
-from .platform_tools import executable_name  # noqa: E402
 
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 # 生成弹幕版要把整个视频重新编码一遍，会把 CPU 占满：ffmpeg 用「低于正常」的优先级跑，
@@ -221,16 +218,9 @@ _TMP_PREFIX = 'danmaku_tmp_'
 def _work_dir(out_path):
     """临时文件夹放在输出目录里，不放 %TEMP%：4K 弹幕版的临时文件可能有几 GB，C 盘空间不够会失败；
     放在同一个盘上，最后改名也是瞬间完成。输出目录里建不了（没有权限）时退回系统临时目录。
-    顺便清掉以前留下的（软件在生成过程中被强行结束时来不及删）。"""
-    folder = os.path.dirname(os.path.abspath(out_path))
-    try:
-        for name in os.listdir(folder):
-            old = os.path.join(folder, name)
-            if name.startswith(_TMP_PREFIX) and os.path.isdir(old) and time.time() - os.path.getmtime(old) > 6 * 3600:
-                shutil.rmtree(old, ignore_errors=True)
-        return tempfile.mkdtemp(prefix=_TMP_PREFIX, dir=folder)
-    except OSError:
-        return tempfile.mkdtemp(prefix=_TMP_PREFIX)
+    不扫描或清理其他任务的目录。"""
+    from .render_files import work_dir
+    return work_dir(out_path, _TMP_PREFIX)
 # 实测 x264 比 Intel 硬件编码更快、文件更小，且任何电脑都可用。
 # 满屏滚动文字很费码率：不限的话 60 帧版本会是原视频的 10 倍大，这里按原码率的 3.5 倍封顶，文字依然清晰。
 
@@ -259,39 +249,26 @@ def _has_cover(ffprobe, video):
         return False
 
 
-def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=None, should_stop=None):
-    """把 ASS 弹幕按 fps 帧率画进视频；被取消时抛 InterruptedError。"""
+def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=None, should_stop=None, *, original=None):
+    """把 ASS 弹幕按 fps 帧率画进视频。只允许覆盖签名和 original 相符的旧成品。取消时抛 InterruptedError。"""
+    from .render_files import RenderFiles
     work = _work_dir(out_path)
+    files = RenderFiles(work, out_path, original)
     try:
         # ass 滤镜对路径里的盘符冒号、方括号等很敏感：复制成简单文件名，并在临时目录里运行
-        shutil.copyfile(ass_file, os.path.join(work, 'dm.ass'))
-        tmp_out = os.path.join(work, 'out.mp4')
-        ffprobe = os.path.join(os.path.dirname(ffmpeg), executable_name('ffprobe'))
-        has_cover = _has_cover(ffprobe, os.path.abspath(video))
+        shutil.copyfile(ass_file, files.reserve('dm.ass'))
+        tmp_out = files.reserve('out.mp4')
+        has_cover = _has_cover(os.path.join(os.path.dirname(ffmpeg), executable_name('ffprobe')), os.path.abspath(video))
         # 弹幕只画到主画面上；原视频里嵌的封面（attached_pic）原样带过去，资源管理器里照样显示封面
         maps = ['-map', '0:v:0', '-map', '0:a?'] + (
             ['-map', '0:v:1', '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic'] if has_cover else [])
         cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', '-i', os.path.abspath(video), *maps,
                '-filter:v:0', f'fps={fps},ass=dm.ass',
-               *_encoder_args(ffprobe, os.path.abspath(video), fps),
-               '-c:a', 'copy', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp_out]
-        proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                creationflags=_NO_WINDOW | _LOW_PRIORITY, text=True, encoding='utf-8', errors='replace')
-        err_lines = []
-        threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True).start()
-        for line in proc.stdout:
-            if should_stop and should_stop():
-                proc.kill()
-                proc.wait()
-                raise InterruptedError('cancelled')
-            if line.startswith('out_time_us=') and duration and on_progress:
-                try:
-                    on_progress(min(1.0, int(line.split('=', 1)[1]) / 1e6 / duration))
-                except ValueError:
-                    pass
-        proc.wait()
-        if proc.returncode != 0 or not os.path.exists(tmp_out):
-            raise RuntimeError(''.join(err_lines[-5:]).strip() or f'ffmpeg 退出码 {proc.returncode}')
-        shutil.move(tmp_out, out_path)
+               *_encoder_args(os.path.join(os.path.dirname(ffmpeg), executable_name('ffprobe')), os.path.abspath(video), fps),
+               '-c:a', 'copy', '-movflags', '+faststart']
+        from .ffmpeg_runner import run_ffmpeg
+        run_ffmpeg(cmd, cwd=work, should_stop=should_stop, render_path=tmp_out, duration=duration,
+                   on_progress=on_progress, flags=_LOW_PRIORITY)
+        files.publish(tmp_out)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        files.close()

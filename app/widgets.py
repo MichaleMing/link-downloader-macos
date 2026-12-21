@@ -1,4 +1,5 @@
 """自定义控件：单行省略文本、封面缩略图（含后台加载）、封面预览窗口。"""
+import logging
 import hashlib
 import os
 import re
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QSizePo
 
 from .config import DATA
 from .theme import c
+from .ui import plain_tip
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36')
@@ -24,21 +26,24 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text='', object_name=None, parent=None):
         super().__init__(parent)
+        self.setTextFormat(Qt.PlainText)
         if object_name:
             self.setObjectName(object_name)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setMinimumWidth(10)
-        self._full = ''
+        self._full = self._extra = ''
         self.set_full_text(text)
 
-    def set_full_text(self, text, tooltip=None):
+    def set_full_text(self, text, tooltip=None, extra=''):
+        """extra：接在最后、可有可无的一句，整句放得下才显示（提示里总有）"""
         text = text or ''
-        tip = tooltip if tooltip is not None else text
+        tip = plain_tip(tooltip if tooltip is not None else text + extra)
+        self.setAccessibleName(text + extra)
         if '\n' in text or '\r' in text:
             text = ' '.join(text.split())       # 单行显示：带换行的文字（抖音文案）会把卡片撑高、排版错乱
-        if text == self._full and tip == self.toolTip():      # 没变就不动（状态栏每秒会设好几次同样的文字）
+        if (text, extra) == (self._full, self._extra) and tip == self.toolTip():      # 没变就不动（状态栏每秒会设好几次同样的文字）
             return
-        self._full = text
+        self._full, self._extra = text, extra
         self.setText(text)
         self.setToolTip(tip)
 
@@ -46,8 +51,19 @@ class ElidedLabel(QLabel):
         p = QPainter(self)
         p.setPen(self.palette().color(self.foregroundRole()))
         p.setFont(self.font())
-        text = self.fontMetrics().elidedText(self._full, Qt.ElideRight, self.width())
+        fm, text = self.fontMetrics(), self._full
+        if self._extra and fm.horizontalAdvance(text + self._extra) <= self.width():
+            text += self._extra
+        text = fm.elidedText(text, Qt.ElideRight, self.width())
         p.drawText(self.rect(), int(Qt.AlignLeft | Qt.AlignVCenter), text)
+
+
+class ShrinkLabel(ElidedLabel):
+    """平时和文字一样宽；一行放不下时可以变窄（末尾省略号，提示里有全文），不会把卡片撑宽。"""
+
+    def __init__(self, text='', object_name=None, parent=None):
+        super().__init__(text, object_name, parent)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
 
 
 # ---------------------------------------------------------------- 封面
@@ -251,7 +267,8 @@ class ThumbLoader(QObject):
             if fresh:
                 self._store_raw(url, data)
             self._signal.done.emit(url, True)
-        except Exception:  # noqa: BLE001 - 封面失败不影响下载
+        except Exception as fallback:  # noqa: BLE001 - 封面失败不影响下载
+            logging.getLogger(__name__).info('获取视频封面失败：%s', type(fallback).__name__)
             self._signal.done.emit(url, False)
 
     def _on_done(self, url, ok):
@@ -266,12 +283,6 @@ class ThumbLoader(QObject):
         else:
             self.failed.add(url)
         self.loaded.emit(url)
-
-    def fetch_raw_sync(self, url, referer=''):
-        """缩略图还没加载完时，保存封面直接同步下载一次。"""
-        data = self._download(url, referer, timeout=20)
-        self._store_raw(url, data)
-        return data
 
 
 class _ThumbSignal(QObject):

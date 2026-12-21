@@ -1,5 +1,11 @@
 # macOS 版改动清单
 
+## 2.9.2 桌面版同步
+
+[上游更新记录](https://github.com/MoyerZhang-Claude/link-downloader/releases)涵盖 2.7.1 到 2.9.2。同步解析、队列、图集、历史、媒体处理、网盘和 Telegram 逻辑。Mac 版继续使用本机浏览器、钥匙串、访达及内置媒体工具。网盘引擎用 macOS 的独占改名操作保护同名文件。PikPak 沿用本项目的分享解析、授权和临时副本校验，BT 保留独立代理设置。
+
+## 2.7.0 初版与上游的差异
+
 2026-12-21 整理发布，适配与新增功能由 [@1171319393-rgb](https://github.com/1171319393-rgb) 完成。对照基准为 [MoyerZhang-Claude/link-downloader v2.7.0](https://github.com/MoyerZhang-Claude/link-downloader/tree/67fe15088655ec07648a2180d9f53d304fbf51e6)。本清单仅列出本仓库保留的源码及相关文件。原版 Windows 安装工程、Android 完整工程和宣传素材未纳入本次发布。
 
 | 变动 | 文件 |

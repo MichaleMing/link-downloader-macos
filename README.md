@@ -1,17 +1,21 @@
 # 链接解析下载器 · macOS 版
 
+**2.9.2.1 更新**　修复断网重试和暂停续传时的分片处理。PikPak 在转存前估算空间、复查登录，退出时最多等待 4 秒保存正在续期的登录信息。Mac 更新可选 GitHub 或第三方镜像 gh-proxy.com，均按 GitHub 提供的 SHA-256 校验。校验通过后打开安装映像，拖到「应用程序」并选择替换。
+
+**2.9.2 更新**　可以粘贴或拖入二维码截图，直接输入 B 站 BV 号，选择图集中的图片，或把音频另存为 M4A。下载历史支持多选，保存位置会记住最近使用的 10 个目录。网盘任务可批量重试。Mac 版保留 PikPak 原画优先、可选临时转存和 BT 智能加速。
+
 把视频、图文、网盘分享和磁力链接一起粘贴到一个窗口，按需选择画质、集数或文件。你可以只保存一段视频、批量整理一个 UP 主的投稿，也可以把评论导出为表格，或把下载好的文件备份到 Google Drive。
 
 **适用环境**　Apple 芯片（arm64）· macOS 15 及以上 · [GPL-3.0](LICENSE)
 
 | 项目来源 | 作者与工作 |
 | --- | --- |
-| [原项目 v2.7.0](https://github.com/MoyerZhang-Claude/link-downloader/tree/67fe15088655ec07648a2180d9f53d304fbf51e6) | [MoyerZhang-Claude](https://github.com/MoyerZhang-Claude) 开发了原版链接解析下载器，提供视频与图文解析、B 站批量下载、评论导出、网盘、Telegram、BT 下载和云盘备份等功能。 |
-| [macOS 独立适配版](docs/CHANGES.md) | [@1171319393-rgb](https://github.com/1171319393-rgb) 完成 Apple 芯片打包、系统交互、登录存储与网络适配，改进视频片段下载，新增 PikPak 分享下载和 BT 智能加速。 |
+| [原项目 v2.9.2](https://github.com/MoyerZhang-Claude/link-downloader/tree/v2.9.2) | [MoyerZhang-Claude](https://github.com/MoyerZhang-Claude) 开发了原版链接解析下载器，提供视频与图文解析、B 站批量下载、评论导出、网盘、Telegram、BT 下载和云盘备份等功能。 |
+| [macOS 独立适配版](docs/CHANGES.md) | [@MichaleMing](https://github.com/MichaleMing) 完成 Apple 芯片打包、系统交互、登录存储与网络适配，改进视频片段下载，新增 PikPak 分享下载和 BT 智能加速。 |
 
-本仓库提供 Mac 版源码和构建脚本。首次使用可先看[从源码构建](#从源码构建)，已有应用可直接看[快速开始](#快速开始)。Windows 和 Android 用户请前往[原作者发布页](https://github.com/MoyerZhang-Claude/link-downloader/releases)。
+[下载 Mac 安装包和对应源码](https://github.com/MichaleMing/link-downloader-macos/releases/latest)。首次使用可先看[从源码构建](#从源码构建)，已有应用可直接看[快速开始](#快速开始)。Windows 和 Android 用户请前往[原作者发布页](https://github.com/MoyerZhang-Claude/link-downloader/releases)。
 
-[Mac 使用说明](使用说明-macOS.md) · [逐文件改动清单](docs/CHANGES.md) · [上游说明文档](https://github.com/MoyerZhang-Claude/link-downloader/blob/67fe15088655ec07648a2180d9f53d304fbf51e6/README.md)
+[Mac 使用说明](使用说明-macOS.md) · [逐文件改动清单](docs/CHANGES.md) · [上游说明文档](https://github.com/MoyerZhang-Claude/link-downloader/blob/v2.9.2/README.md)
 
 ## 功能目录
 
@@ -243,7 +247,7 @@ Mac 版将 Python 桌面界面、原生 arm64 下载引擎、FFmpeg、FFprobe �
 
 遇到某个平台突然无法解析时，先到「设置 → 解析内核」检查 yt-dlp 和 YouTube 组件 Deno。解析内核提供稳定版和预览版通道，更新后重启生效。更新后出现兼容问题时，可以恢复内置版本。
 
-应用本身的版本检查仍指向原作者的发布页。查看本适配版的最新源码，请访问[本仓库提交记录](https://github.com/1171319393-rgb/link-downloader-macos/commits/main/)。
+应用从 [Mac 版发布页](https://github.com/MichaleMing/link-downloader-macos/releases) 检查正式版本。GitHub 下载慢时可以手动选择镜像。若无法获取校验值，请到发布页核对安装包。
 
 ## 从源码构建
 
@@ -271,6 +275,6 @@ go -C pan test -tags nowebtorrent,purego_utp ./...
 
 ## 署名与许可
 
-原作及原版图标、界面归原项目作者所有。Copyright (C) 2026 MoyerZhang-Claude。macOS 适配、下载改进、PikPak 支持和 BT 智能加速由 [@1171319393-rgb](https://github.com/1171319393-rgb) 于 2026 年 12 月完成。本版本独立发布，沿用 [GNU GPL v3.0](LICENSE)，不提供任何担保。请仅下载有权获取的内容。
+原作及原版图标、界面归原项目作者所有。Copyright (C) 2026 MoyerZhang-Claude。macOS 适配、下载改进、PikPak 支持和 BT 智能加速由 [@MichaleMing](https://github.com/MichaleMing) 于 2026 年 12 月完成。本版本独立发布，沿用 [GNU GPL v3.0](LICENSE)，不提供任何担保。请仅下载有权获取的内容。
 
 视频解析使用 [yt-dlp](https://github.com/yt-dlp/yt-dlp)，网盘引擎源自 [PanDL](https://github.com/MoyerZhang-Claude/cloud-drive-link-parsing)。PikPak 分享和来源查询参考 [Gopeed PikPak 扩展](https://github.com/TeamBreakerr/gopeed-extension-pikpak)、[AList](https://github.com/AlistGo/alist/tree/main/drivers/pikpak_share) 和 [PIKPAK-Down](https://github.com/KanoTis/PIKPAK-Down)。[字体许可](app/fonts/OFL.txt)及其他第三方组件的许可各自保留。

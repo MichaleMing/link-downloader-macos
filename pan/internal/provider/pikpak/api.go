@@ -34,6 +34,10 @@ type Provider struct {
 	Accounts          *account.Store
 	SettingsPath      string
 	authMu, restoreMu sync.Mutex
+	renewMu           sync.Mutex
+	leaving           bool
+	pending           chan struct{}
+	stopRenew         context.CancelFunc
 	qr                deviceFlow
 	Protector         account.Protector
 	DownloadClient    *http.Client
@@ -67,14 +71,16 @@ func signature(device, ts string) string {
 }
 
 type file struct {
+	Mime    string `json:"mime_type"`
 	Created string `json:"created_time"`
 	Trashed bool   `json:"trashed"`
 	Hash    string `json:"hash"`
 	Params  struct {
-		Trace string          `json:"trace_file_ids"`
-		Share string          `json:"original_share_id"`
-		File  string          `json:"original_file_id"`
-		Range json.RawMessage `json:"anonymous_play_range"`
+		Duration json.RawMessage `json:"duration"`
+		Trace    string          `json:"trace_file_ids"`
+		Share    string          `json:"original_share_id"`
+		File     string          `json:"original_file_id"`
+		Range    json.RawMessage `json:"anonymous_play_range"`
 	} `json:"params"`
 	Links map[string]struct {
 		URL string `json:"url"`

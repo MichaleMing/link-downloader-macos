@@ -1,6 +1,10 @@
-# 链接解析下载器 2.7.0 · macOS
+# 链接解析下载器 2.9.2.1 · macOS
 
-在 Apple 芯片的 Mac 上打开安装映像，把「链接解析下载器」拖到「应用程序」。打开软件后粘贴分享链接，选清晰度或文件，再点击下载。安装包面向 macOS 15 及以上，并在 macOS 26.5.1 上验证。
+**2.9.2.1 更新**　修复断网重试和暂停续传时的分片处理。PikPak 在转存前估算空间、复查登录，退出时最多等待 4 秒保存正在续期的登录信息。Mac 更新可选 GitHub 或第三方镜像 gh-proxy.com，均按 GitHub 提供的 SHA-256 校验。校验通过后打开安装映像，拖到「应用程序」并选择替换。
+
+**2.9.2 更新**　可以粘贴或拖入二维码截图，直接输入 B 站 BV 号，选择图集中的图片，或把音频另存为 M4A。下载历史支持多选，保存位置会记住最近使用的 10 个目录。网盘任务可批量重试。Mac 版保留 PikPak 原画优先、可选临时转存和 BT 智能加速。
+
+在 Apple 芯片的 Mac 上打开安装映像，把「链接解析下载器」拖到「应用程序」。打开软件后粘贴分享链接，选清晰度或文件，再点击下载。安装包面向 macOS 15 及以上。
 
 下载默认保存在「下载 → 链接解析下载器」，可以在软件设置里修改。设置、历史和登录信息放在 `~/Library/Application Support/VideoDownloader`。需要网页登录时，软件会用本机的 Chrome 或 Edge 打开独立的登录窗口。登录后回到软件点「完成」，登录信息会加密保存在本机。Telegram 从公开源码构建，首次使用需在软件里填写自己的 API ID 和 API Hash。
 
@@ -26,9 +30,9 @@
 
 ## 源码与构建
 
-Mac 版使用 LinkDownloader v2.7.0 的桌面和网盘引擎源码。原作者为 MoyerZhang-Claude，许可证见 `LICENSE`。 [原项目源码](https://github.com/MoyerZhang-Claude/link-downloader/tree/67fe15088655ec07648a2180d9f53d304fbf51e6) [v2.7.0 发布页](https://github.com/MoyerZhang-Claude/link-downloader/releases/tag/v2.7.0)
+Mac 版使用 LinkDownloader v2.9.2 的桌面和网盘引擎源码。原作者为 MoyerZhang-Claude，许可证见 `LICENSE`。 [原项目源码](https://github.com/MoyerZhang-Claude/link-downloader/tree/v2.9.2) [v2.9.2 发布页](https://github.com/MoyerZhang-Claude/link-downloader/releases/tag/v2.9.2)
 
-在 Apple 芯片 Mac 的 Python 3.12 虚拟环境安装 `requirements.txt`，准备 Go 1.27 和适用于 arm64 的 FFmpeg、FFprobe、Deno。将 `LINKDOWNLOADER_MEDIA_DIR` 指向这三个可执行文件所在目录，再运行 `tools/build_macos.sh`。Mac 构建使用 PySide6 6.11.3，解析内核使用 v2.7.0 指定的版本。
+在 Apple 芯片 Mac 的 Python 3.12 虚拟环境安装 `requirements.txt`，准备 Go 1.27 和适用于 arm64 的 FFmpeg、FFprobe、Deno。将 `LINKDOWNLOADER_MEDIA_DIR` 指向这三个可执行文件所在目录，再运行 `tools/build_macos.sh`。Mac 构建使用 PySide6 6.11.3，解析内核使用 v2.9.2 指定的版本。
 
 应用内置 FFmpeg 9.1、FFprobe 9.1 和 Deno 2.7.6。 [FFmpeg 与 FFprobe 二进制](https://ffmpeg.martin-riedl.de/) [FFmpeg 源码](https://ffmpeg.org/download.html) [Deno 二进制](https://www.npmjs.com/package/@deno/darwin-arm64/v/2.7.6) [Deno 源码和许可](https://github.com/denoland/deno/tree/v2.7.6)
 

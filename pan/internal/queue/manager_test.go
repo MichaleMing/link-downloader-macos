@@ -1,8 +1,11 @@
 package queue
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"pandl/internal/account"
 	"pandl/internal/config"
+	"pandl/internal/engine"
 	"pandl/internal/provider/direct"
 )
 
@@ -22,9 +27,14 @@ import (
 type fileServer struct {
 	data   []byte
 	name   string
-	slow   time.Duration // 每 32KB 睡多久
+	slow   time.Duration // 每 32KB 睡多久。开始用以后要改，用 setSlow
 	status int
+	tail   <-chan struct{} // 非空时暂扣文件最后一块，保证能在下载中途测试移除、重启
+	mu     sync.Mutex      // 管 slow：测试改它的时候，上一个请求可能还没收尾
 }
+
+func (s *fileServer) setSlow(d time.Duration) { s.mu.Lock(); s.slow = d; s.mu.Unlock() }
+func (s *fileServer) nap() time.Duration      { s.mu.Lock(); defer s.mu.Unlock(); return s.slow }
 
 func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.status != 0 {
@@ -54,15 +64,23 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(code)
 	for off := 0; off < len(body); off += 32 << 10 {
 		e := min(off+32<<10, len(body))
-		if _, err := w.Write(body[off:e]); err != nil {
-			return
-		}
-		if s.slow > 0 {
+		if s.tail != nil && end == size-1 && e == len(body) {
 			w.(http.Flusher).Flush()
 			select {
 			case <-r.Context().Done():
 				return
-			case <-time.After(s.slow):
+			case <-s.tail:
+			}
+		}
+		if _, err := w.Write(body[off:e]); err != nil {
+			return
+		}
+		if nap := s.nap(); nap > 0 {
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(nap):
 			}
 		}
 	}
@@ -220,7 +238,7 @@ func TestPauseResume(t *testing.T) {
 	if paused.Downloaded <= 0 || paused.Downloaded >= int64(len(fs.data)) {
 		t.Fatalf("暂停时的进度不对：%d", paused.Downloaded)
 	}
-	fs.slow = 0
+	fs.setSlow(0)
 	if err := m.Resume(v.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -230,18 +248,24 @@ func TestPauseResume(t *testing.T) {
 }
 
 func TestResumeAfterRestart(t *testing.T) {
-	fs := &fileServer{data: randBytes(4 << 20), slow: 10 * time.Millisecond}
+	tail := make(chan struct{})
+	fs := &fileServer{data: randBytes(4 << 20), tail: tail}
 	srv := httptest.NewServer(fs)
 	defer srv.Close()
 	dataDir, dlDir := t.TempDir(), t.TempDir()
 
 	m := newManager(t, dataDir, dlDir, newRecorder(), nil)
+	defer m.Close()
 	v := addURL(t, m, srv.URL+"/a.bin")
 	waitFor(t, "开始有进度", func() bool { g, _ := m.Get(v.ID); return g.Downloaded > 256<<10 })
+	g, _ := m.Get(v.ID)
+	if g.Downloaded <= 0 || g.Downloaded >= int64(len(fs.data)) || g.Status != StatusRunning {
+		t.Fatalf("关软件前应在下载中，实际 %s，已写 %d", g.Status, g.Downloaded)
+	}
 	m.Close() // 模拟关闭软件
 
 	// 重新打开：任务应该还在，并且自动从断点继续
-	fs.slow = 0
+	close(tail)
 	m2 := newManager(t, dataDir, dlDir, newRecorder(), nil)
 	defer m2.Close()
 	list := m2.List()
@@ -254,7 +278,8 @@ func TestResumeAfterRestart(t *testing.T) {
 }
 
 func TestRemoveDeletesPartialFile(t *testing.T) {
-	fs := &fileServer{data: randBytes(4 << 20), slow: 10 * time.Millisecond}
+	// 4 路各攒满 1 MiB 才写盘。仅靠放慢服务端，第一次观察到进度时可能已经完成并改名。
+	fs := &fileServer{data: randBytes(4 << 20), tail: make(chan struct{})}
 	srv := httptest.NewServer(fs)
 	defer srv.Close()
 	rec := newRecorder()
@@ -264,17 +289,51 @@ func TestRemoveDeletesPartialFile(t *testing.T) {
 	v := addURL(t, m, srv.URL+"/a.bin")
 	waitFor(t, "开始有进度", func() bool { g, _ := m.Get(v.ID); return g.Downloaded > 0 })
 	g, _ := m.Get(v.ID)
+	if g.Downloaded <= 0 || g.Downloaded >= int64(len(fs.data)) || g.Status != StatusRunning {
+		t.Fatalf("移除前应在下载中，实际 %s，已写 %d", g.Status, g.Downloaded)
+	}
 	partial := g.FilePath + partialExt
+	neighbor := g.FilePath + ".other" + partialExt
+	other := []byte("another task")
+	if err := os.WriteFile(neighbor, other, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(partial); err != nil {
 		t.Fatalf("下载中应该有临时文件：%v", err)
 	}
-	if err := m.Remove(v.ID, false); err != nil {
-		t.Fatal(err)
+	// TaskRemoved 只表示已从队列摘下。卡住文件操作，保证这次通知一定早于实际清理。
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	var report RemovalReport
+	var removeErr error
+	func() {
+		m.filesMu.Lock()
+		defer m.filesMu.Unlock()
+		go func() {
+			defer close(done)
+			report, removeErr = m.RemoveManyWithReport(ctx, []string{v.ID}, false)
+		}()
+		waitFor(t, "任务被删除", func() bool { rec.mu.Lock(); defer rec.mu.Unlock(); return rec.gone[v.ID] })
+		select {
+		case <-done:
+			t.Fatal("临时文件清理前不应返回移除结果")
+		default:
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		t.Fatal("未等到临时文件清理结果")
+	case <-done:
 	}
-	waitFor(t, "任务被删除", func() bool { rec.mu.Lock(); defer rec.mu.Unlock(); return rec.gone[v.ID] })
+	if removeErr != nil || report.Deleted != 1 || len(report.Items) != 1 ||
+		report.Items[0].ID != v.ID || report.Items[0].Kind != "partial" || report.Items[0].Status != "deleted" {
+		t.Fatalf("临时文件清理回执不符：%+v %v", report, removeErr)
+	}
 	if _, err := os.Stat(partial); !os.IsNotExist(err) {
 		t.Fatal("临时文件应该被删除")
 	}
+	sameFile(t, neighbor, other)
 	if len(m.List()) != 0 {
 		t.Fatal("列表里不应该还有任务")
 	}
@@ -322,6 +381,121 @@ func TestPermanentFailureNoAutoRetry(t *testing.T) {
 	got, _ := m.Get(v.ID)
 	if got.RetryAt != 0 || got.Error == "" {
 		t.Fatalf("404 不应该自动重试，且应有错误信息：%+v", got)
+	}
+}
+
+// refuseLogin 是登录失效了的网盘：取下载地址、清理残留时都说失效。
+type refuseLogin struct{ err error }
+
+func (r refuseLogin) Resolve(context.Context, json.RawMessage, bool) (*engine.Source, error) {
+	return nil, r.err
+}
+func (r refuseLogin) Sweep(context.Context, []json.RawMessage) error { return r.err }
+
+// 没登录、登录失效造成的失败要标出来（界面据此给「登录」按钮），失效的还要告诉外壳；重试时标记要去掉
+func TestNeedLogin(t *testing.T) {
+	var mu sync.Mutex
+	told := map[string]int{}
+	dataDir := t.TempDir()
+	m, err := New(Options{DataDir: dataDir, Defaults: config.Defaults(t.TempDir()), Events: newRecorder(),
+		OnExpired: func(p string) { mu.Lock(); told[p]++; mu.Unlock() }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Register("gone", refuseLogin{engine.Permanent(fmt.Errorf("某网盘%w", account.ErrExpired))})
+	m.Register("none", refuseLogin{engine.Permanent(account.NeedLogin(errors.New("先登录")))})
+	m.Register("full", refuseLogin{engine.Permanent(errors.New("空间不够"))})
+	m.Start()
+	count := func(p string) int { mu.Lock(); defer mu.Unlock(); return told[p] }
+	waitFor(t, "清理残留时发现登录失效", func() bool { return count("gone") == 1 })
+	ids := map[string]string{}
+	for _, p := range []string{"gone", "none", "full"} {
+		v, err := m.Add(AddRequest{Provider: p, Source: json.RawMessage(`{}`), Name: p + ".bin", Size: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[p] = v.ID
+	}
+	for p, want := range map[string]bool{"gone": true, "none": true, "full": false} {
+		waitFor(t, p+" 失败", func() bool { return status(m, ids[p]) == StatusFailed })
+		v, _ := m.Get(ids[p])
+		b, _ := json.Marshal(v)
+		var wire map[string]any
+		if err := json.Unmarshal(b, &wire); err != nil {
+			t.Fatal(err)
+		}
+		if wire["code"] != map[string]string{"gone": "login_expired", "none": "login_required", "full": "other"}[p] {
+			t.Errorf("%s code=%v", p, wire["code"])
+		}
+		if v.NeedLogin != want || v.Error == "" || v.RetryAt != 0 {
+			t.Errorf("%s：%+v", p, v)
+		}
+	}
+	waitFor(t, "下载失败时告诉外壳", func() bool { return count("gone") == 2 })
+	if count("none")+count("full") != 0 {
+		t.Errorf("只有失效的才要告诉外壳：%v", told)
+	}
+	m.Close()
+
+	// 重新打开：标记还在；登录好了再试，成不成都不能留着旧标记
+	m2 := newManager(t, dataDir, t.TempDir(), newRecorder(), nil)
+	defer m2.Close()
+	if v, _ := m2.Get(ids["none"]); !v.NeedLogin || v.Code != "login_required" {
+		t.Error("重启以后还要知道是因为没登录")
+	}
+	m2.Register("none", refuseLogin{engine.Permanent(errors.New("别的错"))})
+	if err := m2.Resume(ids["none"]); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "重试后失败", func() bool { v, _ := m2.Get(ids["none"]); return v.Error == "别的错" })
+	if v, _ := m2.Get(ids["none"]); v.NeedLogin || v.Code != "other" {
+		t.Error("这次不是登录的问题了")
+	}
+}
+
+// deadDrive 是连不上的网盘：清理临时文件、扫残留都一直等，直到被取消。
+type deadDrive struct{ asked chan string }
+
+func (d deadDrive) Resolve(context.Context, json.RawMessage, bool) (*engine.Source, error) {
+	return nil, engine.Permanent(errors.New("连不上"))
+}
+func (d deadDrive) wait(ctx context.Context, what string) error {
+	d.asked <- what
+	<-ctx.Done()
+	return ctx.Err()
+}
+func (d deadDrive) Sweep(ctx context.Context, _ []json.RawMessage) error { return d.wait(ctx, "sweep") }
+func (d deadDrive) Finish(ctx context.Context, _ json.RawMessage) error  { return d.wait(ctx, "finish") }
+
+// 连不上网盘时退出软件：不能干等后台清理（以前要等 1～2 分钟，界面等不及会强行结束引擎）；没清完的留着，也不算一次失败
+func TestCloseWhileDriveUnreachable(t *testing.T) {
+	old := closeGrace
+	closeGrace = 200 * time.Millisecond
+	defer func() { closeGrace = old }()
+	dataDir := t.TempDir()
+	m, err := New(Options{DataDir: dataDir, Defaults: config.Defaults(t.TempDir()), Events: newRecorder()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := deadDrive{asked: make(chan string, 8)}
+	m.Register("dead", d)
+	m.cleanups = []Cleanup{{Provider: "dead", Source: json.RawMessage(`{}`)}}
+	m.Start()
+	if a, b := <-d.asked, <-d.asked; a == b {
+		t.Fatalf("启动时应该清理一次、扫一次残留：%s %s", a, b)
+	}
+	t0 := time.Now()
+	m.Close()
+	if took := time.Since(t0); took > 2*time.Second {
+		t.Fatalf("退出用了 %v", took)
+	}
+	m2, err := New(Options{DataDir: dataDir, Defaults: config.Defaults(t.TempDir()), Events: newRecorder()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	if len(m2.cleanups) != 1 || m2.cleanups[0].Tries != 0 {
+		t.Fatalf("没清完的要留到下次：%+v", m2.cleanups)
 	}
 }
 

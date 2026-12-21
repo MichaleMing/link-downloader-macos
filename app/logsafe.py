@@ -6,35 +6,16 @@
 - 请求头里的 Cookie、Authorization 整行打码；
 - 用户文件夹（C:\\Users\\名字）换成 %USERPROFILE%，不暴露 Windows 用户名。
 """
+import faulthandler
 import logging
 import re
-
-# 网址参数、Cookie 里常见的敏感名字（不分大小写，要求是完整的名字：design= 不会被当成 sign=）
-_NAMES = (
-    'sign', 'signature', 'sig', 'lsig', 'upsig', 'ssig', 'token', 'access_token', 'refresh_token', 'id_token',
-    'auth_key', 'authkey', 'auth_token', 'auth', 'key', 'wts', 'w_rid', 'hdnts', 'hdnea', 'policy', 'key-pair-id',
-    'x-amz-signature', 'x-amz-credential', 'x-amz-security-token', 'x-goog-signature', 'x-oss-signature',
-    'pwd', 'passwd', 'password', 'passcode', 'code', 'csrf', 'csrf_token',
-    'sessdata', 'bili_jct', 'dedeuserid', 'dedeuserid__ckmd5', 'buvid3', 'buvid4', 'sid',
-    'sessionid', 'sessionid_ss', 'sid_tt', 'sid_guard', 'ttwid', 'passport_csrf_token', 'ct0', 'kuaishou.web.cp.api_st',
-    'sapisid', 'apisid', 'hsid', 'ssid', 'login_info', 'bduss', 'bduss_bfess', 'stoken', '__puus', '__pus',
-)
-_PARAM = re.compile(r'(?i)(?<![\w.\-])(' + '|'.join(re.escape(n) for n in sorted(_NAMES, key=len, reverse=True))
-                    + r'|__secure-[\w\-]+)=([^&;\s\'"<>#]+)')
-_HEADER = re.compile(r'(?i)\b((?:set-)?cookie|authorization)\b(["\']?\s*[:=]\s*)[^\r\n]+')
-_HOME = re.compile(r'(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\s:*?"<>|]+')
+import os
 
 
 def redact(text):
-    if not text:
-        return text
-    if '=' in text:
-        text = _PARAM.sub(lambda m: f'{m.group(1)}=***', text)
-    if 'ookie' in text or 'uthorization' in text or 'OOKIE' in text or 'UTHORIZATION' in text:
-        text = _HEADER.sub(lambda m: f'{m.group(1)}{m.group(2)}***', text)
-    if ':' in text:
-        text = _HOME.sub('%USERPROFILE%', text)
-    return text
+    # 启动时先启用崩溃记录，此时还没选好解析内核，不能提前导入 core。
+    from .core.redaction import redact as mask
+    return re.sub(r'/Users/[^/\s]+', '/Users/***', mask(text))
 
 
 class Formatter(logging.Formatter):
@@ -42,3 +23,46 @@ class Formatter(logging.Formatter):
 
     def format(self, record):
         return redact(super().format(record))
+
+
+_crash_file = None  # faulthandler 只记文件描述符，文件要一直保持打开
+
+
+def enable_crash_log(data):
+    global _crash_file
+    if _crash_file is not None:
+        return
+    try:
+        folder = os.path.join(data, 'logs')
+        os.makedirs(folder, exist_ok=True)
+        _crash_file = open(os.path.join(folder, 'crash.log'), 'ab', buffering=0)
+        faulthandler.enable(file=_crash_file, all_threads=True)
+    except (OSError, RuntimeError) as exc:
+        logging.getLogger(__name__).info('无法启用崩溃日志：%s', type(exc).__name__)
+
+
+def recent(path):
+    """只回读当前日志末尾，避免大文件拖慢启动或把旧记录再写一遍。"""
+    try:
+        with open(path, 'rb') as stream:
+            offset = max(0, os.fstat(stream.fileno()).st_size - 65536)
+            stream.seek(offset)
+            chunk = stream.read(65536)
+        if offset:
+            chunk = chunk.partition(b'\n')[2]
+        return '\n'.join(redact(chunk.decode('utf-8', 'replace')).splitlines()[-150:])
+    except OSError:
+        return ''
+
+
+class ViewHandler(logging.Handler):
+    def __init__(self, send):
+        super().__init__(logging.INFO)
+        self.send = send
+        self.setFormatter(Formatter('%(asctime)s %(levelname)s %(message)s', '%Y-%m-%d %H:%M:%S'))
+
+    def emit(self, record):
+        try:
+            self.send(self.format(record))
+        except RuntimeError:
+            pass  # 窗口已销毁

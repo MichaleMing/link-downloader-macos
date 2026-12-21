@@ -48,6 +48,9 @@ func (p *Provider) pass(ctx context.Context, id, pwd string) (string, error) {
 
 func (p *Provider) Open(ctx context.Context, l share.Link, pwd string) (share.Session, error) {
 	id, root, _ := strings.Cut(l.ID, "/")
+	if root == "" {
+		root = l.Extra["sub"]
+	}
 	if id == "" {
 		return nil, share.ErrNotFound
 	}
@@ -124,6 +127,7 @@ func (s *session) readDir(ctx context.Context, parent, prefix string) ([]share.E
 			name := fsutil.SanitizeName(f.Name)
 			e := share.Entry{ID: f.ID, Name: name, IsDir: f.Kind == "drive#folder", Path: prefix + name, Size: -1}
 			if !e.IsDir {
+				e.NoStage = f.publicMedia()
 				if size, err := f.Size.Int64(); err == nil && size >= 0 {
 					e.Size = size
 				}

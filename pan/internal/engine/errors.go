@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -12,7 +15,11 @@ var (
 	// ErrNoRange 表示服务器不支持分段下载，引擎会自动降级为单连接。
 	ErrNoRange      = errors.New("服务器不支持分段下载")
 	errStall        = errors.New("连接长时间收不到数据")
+	errTaken        = errors.New("剩下的部分已经交给别的连接")
 	errPrematureEOF = errors.New("连接提前断开")
+	// errSlowCut：这条连接先快后慢（被服务器限速了），主动断开重连；errSlowRenew：重连后也快不起来，换个下载地址再连
+	errSlowCut   = errors.New("连接被限速，重新连接")
+	errSlowRenew = errors.New("重新连接后仍被限速，换下载地址")
 )
 
 // HTTPError 表示服务器返回了非预期的状态码。
@@ -82,16 +89,24 @@ func IsPermanent(err error) bool {
 type errKind int
 
 const (
-	kindRetry    errKind = iota // 网络抖动等，稍后重试
-	kindThrottle                // 服务器限流/繁忙，等久一点再试
-	kindRefresh                 // 下载地址失效，需要重新获取
-	kindNoRange                 // 服务器不支持分段
-	kindFatal                   // 直接失败
+	kindRetry     errKind = iota // 网络抖动等，稍后重试
+	kindThrottle                 // 服务器限流/繁忙，等久一点再试
+	kindRefresh                  // 下载地址失效，需要重新获取
+	kindNoRange                  // 服务器不支持分段
+	kindFatal                    // 直接失败
+	kindSlowCut                  // 先快后慢：马上重连（不算失败）
+	kindSlowRenew                // 重连也没用：换个下载地址再连
 )
 
 func classify(err error) errKind {
 	if errors.Is(err, ErrNoRange) {
 		return kindNoRange
+	}
+	if errors.Is(err, errSlowCut) {
+		return kindSlowCut
+	}
+	if errors.Is(err, errSlowRenew) {
+		return kindSlowRenew
 	}
 	if IsPermanent(err) || errors.Is(err, context.Canceled) {
 		return kindFatal
@@ -120,4 +135,43 @@ func classify(err error) errKind {
 		}
 	}
 	return kindRetry
+}
+
+// NetworkTimeout 是没有收到应答，不足以判定整机离线。只让这一项退避。
+// 拒绝、代理、登录、站点限速和内容错误仍按各自原有的次数处理。
+func NetworkTimeout(err error) bool {
+	if err == nil || IsPermanent(err) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var op *net.OpError
+	var dns *net.DNSError
+	var httpErr *HTTPError
+	var throttle *ThrottleError
+	var refresh *RefreshError
+	if errors.As(err, &op) && op.Op == "proxyconnect" || errors.As(err, &dns) || errors.As(err, &httpErr) || errors.As(err, &throttle) || errors.As(err, &refresh) {
+		return false
+	}
+	var n net.Error
+	return errors.Is(err, errStall) || errors.As(err, &n) && n.Timeout()
+}
+
+// Offline 只认系统明确报告的断网、路由不可达和暂时无法解析地址。
+// 网站拒绝、节点连接超时、错误的域名和证书不应挡住整个队列。
+func Offline(err error) bool {
+	if err == nil || IsPermanent(err) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "proxyconnect" {
+		return false
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return !dns.IsNotFound && (dns.IsTimeout || dns.IsTemporary)
+	}
+	if errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.ENETDOWN) || errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+	// Winsock 的三个对应错误码，和 Go 在 Windows 上合成的 POSIX 常量不同。
+	return runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(10050)) || errors.Is(err, syscall.Errno(10051)) || errors.Is(err, syscall.Errno(10065)))
 }

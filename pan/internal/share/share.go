@@ -13,8 +13,8 @@ const (
 	Baidu   = "baidu"
 	Quark   = "quark"
 	Pan123  = "pan123"
-	PikPak  = "pikpak"
 	Mega    = "mega"
+	PikPak  = "pikpak"
 	Direct  = "direct"
 	Torrent = "torrent" // 磁力链接 / BT 种子
 )
@@ -49,6 +49,7 @@ type Link struct {
 
 // Entry 是分享里的一个文件或文件夹。
 type Entry struct {
+	NoStage bool   `json:"noStage,omitempty"`
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	IsDir   bool   `json:"isDir"`

@@ -12,9 +12,10 @@ import time
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QPainterPath
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QCheckBox, QDialog, QHBoxLayout, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
+from .ui_kit import wrapped_label as _label
 from . import bilibili, comments
 from .platform_tools import open_path
 from .ui import Combo, spark_paths
@@ -40,13 +41,6 @@ def spark_svg():
             i += 1
         paths.append('<path d="' + ' '.join(d) + 'Z"/>')
     return ('<svg viewBox="0 -4 100 100" xmlns="http://www.w3.org/2000/svg" fill="currentColor">' + ''.join(paths) + '</svg>')
-
-
-def _label(text, name, wrap=True):
-    lab = QLabel(text)
-    lab.setObjectName(name)
-    lab.setWordWrap(wrap)
-    return lab
 
 
 def _restyle(w, name):

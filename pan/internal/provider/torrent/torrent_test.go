@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"os"
@@ -47,10 +48,21 @@ func seed(t *testing.T, parent, name string, files map[string][]byte, uploadBps 
 		t.Fatal(err)
 	}
 	mi := &metainfo.MetaInfo{InfoBytes: ib}
+	return mi, seedInfo(t, parent, mi, uploadBps)
+}
+
+// seedInfo 用另一个 BT 客户端给 parent 里的 mi 做种。
+func seedInfo(t *testing.T, parent string, mi *metainfo.MetaInfo, uploadBps int) *torrent.Client {
+	t.Helper()
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = parent
 	cfg.Seed = true
 	cfg.NoDHT = true
+	cfg.NoDefaultPortForwarding = true
 	cfg.DisableTrackers = true
 	cfg.ListenPort = 0
 	cfg.ListenHost = func(string) string { return "127.0.0.1" }
@@ -75,17 +87,19 @@ func seed(t *testing.T, parent, name string, files map[string][]byte, uploadBps 
 	if tt.BytesCompleted() != info.TotalLength() {
 		t.Fatalf("做种的数据不完整：%d/%d", tt.BytesCompleted(), info.TotalLength())
 	}
-	return mi, cl
+	return cl
 }
 
 func testManager(t *testing.T, seeder *torrent.Client) *Manager {
 	m := New(t.TempDir(), nil)
 	m.testConfig = func(cfg *torrent.ClientConfig) {
 		cfg.NoDHT = true
+		cfg.NoDefaultPortForwarding = true
 		cfg.DisableTrackers = true
 		cfg.ListenHost = func(string) string { return "127.0.0.1" }
 		cfg.DisableIPv6 = true
 	}
+	m.noTrackers = true
 	m.testAdded = func(tt *torrent.Torrent) { tt.AddClientPeer(seeder) }
 	t.Cleanup(m.Close)
 	return m
@@ -149,6 +163,9 @@ func TestFetchSelectedFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(src.RelativeFiles) != 2 || src.RelativeFiles[0] != "a.bin" || src.RelativeFiles[1] != "c.txt" {
+		t.Fatalf("交给队列的文件清单不对：%v", src.RelativeFiles)
+	}
 	dest := filepath.Join(t.TempDir(), "测试种子.pandl")
 	var last int64
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -208,6 +225,22 @@ func TestFetchSingleFilePauseResume(t *testing.T) {
 	if paused <= 0 || paused >= int64(len(data)) {
 		t.Fatalf("暂停时的进度 %d", paused)
 	}
+	// BT 只认整块校验过的数据：暂停时只收到一部分的块要重下，有几块这样的是随机的。数一数硬盘上有几块是完整的
+	info, err := mi.UnmarshalInfo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err := os.ReadFile(dest + ".part")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var have int64
+	for i := range info.NumPieces() {
+		p := info.Piece(i)
+		if end := p.Offset() + p.Length(); end <= int64(len(disk)) && sha1.Sum(disk[p.Offset():end]) == [20]byte(p.V1Hash().Unwrap()) {
+			have += p.Length()
+		}
+	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel2()
 	var received int64
@@ -221,12 +254,52 @@ func TestFetchSingleFilePauseResume(t *testing.T) {
 	if _, err := os.Stat(dest + ".part"); err == nil {
 		t.Fatal("留下了 .part 文件")
 	}
-	// 继续时只从网上收剩下的（已经下好的部分核对一下就用，不重下）
-	// 暂停时收了一部分、还没校验的块要重下（BT 只认整块校验过的数据），所以只能这样比：没有从头重下
-	if received > int64(len(data))-paused/2 {
-		t.Fatalf("继续时从网上收了 %d 字节，暂停前已有 %d / %d", received, paused, len(data))
+	// 继续时只从网上收剩下的：已经下好的块核对一下就用，不重下
+	if have == 0 || received > int64(len(data))-have {
+		t.Fatalf("继续时从网上收了 %d 字节；暂停时收到 %d，其中完整的块 %d，一共 %d", received, paused, have, len(data))
 	}
-	t.Logf("暂停时 %d 字节，继续时从网上收了 %d 字节", paused, received)
+	t.Logf("暂停时收到 %d 字节，其中完整的块 %d；继续时从网上收了 %d 字节", paused, have, received)
+}
+
+// 设置里的限速对种子也有效，下载中途改了马上生效
+func TestSpeedLimit(t *testing.T) {
+	data := random(5 << 20)
+	mi, seeder := seed(t, t.TempDir(), "movie.mkv", map[string][]byte{"": data}, 0)
+	m := testManager(t, seeder)
+	s := open(t, m, mi)
+	root, _ := s.List(context.Background(), "")
+	_, _, raw, err := s.Bundle(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewResolver(m)
+	r.SetSpeedLimit(1 << 20)
+	src, err := r.Resolve(context.Background(), raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	start := time.Now()
+	dest := filepath.Join(t.TempDir(), "movie.mkv.pandl")
+	if err := src.Fetch(ctx, dest, func(engine.FetchProgress) {}); err != nil {
+		t.Fatal(err)
+	}
+	// 5 MB，先有 1 MB 的额度，剩下的每秒 1 MB（最后一次读到的不用等）
+	if el := time.Since(start); el < 3*time.Second {
+		t.Fatalf("限速 1 MB/s，5 MB 只用了 %v", el)
+	} else {
+		t.Logf("限速 1 MB/s：5 MB 用了 %.1f 秒", el.Seconds())
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("内容不对：%v", err)
+	}
+	r.SetSpeedLimit(0)
+	start = time.Now()
+	if err := src.Fetch(ctx, filepath.Join(t.TempDir(), "2.pandl"), func(engine.FetchProgress) {}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("不限速：%.1f 秒", time.Since(start).Seconds())
 }
 
 func TestTaskSourceJSON(t *testing.T) {
@@ -234,5 +307,72 @@ func TestTaskSourceJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"ih":"0123456789abcdef0123456789abcdef01234567","files":[0,2]}`), &src); err != nil ||
 		len(src.Files) != 2 {
 		t.Fatal(err)
+	}
+}
+
+// 本地只差最后一块且暂时无人做种。取消后重进同一个种子，校验并补齐缺块。
+func TestWaitLastPieceCancel(t *testing.T) {
+	data := random(100 * (64 << 10))
+	mi, seeder := seed(t, t.TempDir(), "last.mkv", map[string][]byte{"": data}, 0)
+	m := testManager(t, seeder)
+	s := open(t, m, mi)
+	root, err := s.List(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, raw, err := s.Bundle(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := NewResolver(m).Resolve(context.Background(), raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(t.TempDir(), "last.mkv.pandl")
+	have := len(data) - (64 << 10)
+	if err = os.WriteFile(dest+".part", data[:have], 0600); err != nil {
+		t.Fatal(err)
+	}
+	neighbors := []string{dest + ".other.part", dest + ".mine", filepath.Join(filepath.Dir(dest), "last.mkv")}
+	for _, f := range neighbors {
+		if err = os.WriteFile(f, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := m.testAdded
+	m.testAdded = nil
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	var start time.Time
+	err = src.Fetch(ctx, dest, func(p engine.FetchProgress) {
+		if p.Done == int64(have) {
+			if start.IsZero() {
+				start = time.Now()
+			} else if time.Since(start) >= time.Second {
+				start = time.Now()
+				cancel()
+			}
+		}
+	})
+	if !errors.Is(err, context.Canceled) || start.IsZero() || time.Since(start) > 3*time.Second {
+		t.Fatalf("末块未返回时取消：%v，等待 %s", err, time.Since(start))
+	}
+	t.Logf("停在 99%% 后取消用时 %s", time.Since(start))
+	if _, err = os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatal("留有未完成成品")
+	}
+	m.testAdded = add
+	retry, stop := context.WithTimeout(context.Background(), 30*time.Second)
+	defer stop()
+	if err = src.Fetch(retry, dest, func(engine.FetchProgress) {}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("成品不完整 %v", err)
+	}
+	for _, f := range neighbors {
+		if got, err := os.ReadFile(f); err != nil || string(got) != "keep" {
+			t.Fatal("旁边文件被改动")
+		}
 	}
 }

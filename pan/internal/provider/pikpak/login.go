@@ -114,7 +114,7 @@ func (p *Provider) StartQR(ctx context.Context) (account.QRCode, error) {
 	rand.Read(id[:])
 	dt := time.Duration(max(2, r.Interval)) * time.Second
 	p.qr = deviceFlow{hex.EncodeToString(id[:]), r.Device, time.Now().Add(dt), time.Now().Add(time.Duration(r.TTL) * time.Second), dt}
-	return account.QRCode{ID: p.qr.id, Content: uri, Hint: "请在浏览器中确认授权"}, nil
+	return account.QRCode{ID: p.qr.id, Link: uri, Hint: "请在浏览器中确认授权"}, nil
 }
 func (p *Provider) PollQR(ctx context.Context, id string) (account.QRState, *account.Account, error) {
 	p.authMu.Lock()
@@ -157,17 +157,40 @@ func (r result) expiry() int64 {
 	}
 	return time.Now().Unix() + 1800
 }
-func (p *Provider) Check(ctx context.Context, a account.Account) (account.Account, error) {
+
+// Called with authMu held. Register before issuing a rotating refresh, and
+// keep it registered through the conditional, durable account-store write.
+func (p *Provider) renew(ctx context.Context, a account.Account, force bool) (account.Account, error) {
 	if a.Token == "" || a.UID == "" || a.Cookies["device"] == "" {
 		return a, loginRequired
 	}
-	if a.ExpiresAt > time.Now().Unix()+45 {
+	if !force && a.ExpiresAt > time.Now().Unix()+45 {
 		return a, nil
 	}
 	if a.Cookies["refresh"] == "" {
 		return a, loginRequired
 	}
-	r, e := p.call(ctx, userAPI+"token", a.Cookies["device"], "", "", map[string]string{"client_id": clientID, "grant_type": "refresh_token", "refresh_token": a.Cookies["refresh"]})
+	if err := ctx.Err(); err != nil {
+		return a, err
+	}
+	p.renewMu.Lock()
+	if p.leaving {
+		p.renewMu.Unlock()
+		return a, context.Canceled
+	}
+	renewCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 16*time.Second)
+	done := make(chan struct{})
+	p.pending, p.stopRenew = done, cancel
+	p.renewMu.Unlock()
+	defer func() {
+		cancel()
+		p.renewMu.Lock()
+		close(done)
+		p.pending, p.stopRenew = nil, nil
+		p.renewMu.Unlock()
+	}()
+	old := a
+	r, e := p.call(renewCtx, userAPI+"token", a.Cookies["device"], "", "", map[string]string{"client_id": clientID, "grant_type": "refresh_token", "refresh_token": a.Cookies["refresh"]})
 	if e != nil {
 		return a, e
 	}
@@ -180,6 +203,9 @@ func (p *Provider) Check(ctx context.Context, a account.Account) (account.Accoun
 	a.Cookies = map[string]string{"device": a.Cookies["device"], "refresh": r.Refresh}
 	a.Token = r.Access
 	a.ExpiresAt = r.expiry()
+	if p.Accounts == nil || !p.Accounts.ReplaceIfCurrent(old, a) {
+		return old, errors.New("PikPak 账号已切换或续登结果无法保存，请重新检查登录")
+	}
 	return a, nil
 }
 func (p *Provider) drive(ctx context.Context, owner, path string, body any) (result, error) {
@@ -192,14 +218,9 @@ func (p *Provider) drive(ctx context.Context, owner, path string, body any) (res
 	if !ok || old.UID != owner {
 		return result{}, loginRequired
 	}
-	a, e := p.Check(ctx, old)
+	a, e := p.renew(ctx, old, false)
 	if e != nil {
 		return result{}, e
-	}
-	if a.Token != old.Token || a.ExpiresAt != old.ExpiresAt {
-		if !p.Accounts.ReplaceIfCurrent(old, a) {
-			return result{}, loginRequired
-		}
 	}
 	device := a.Cookies["device"]
 	method := "GET"
@@ -228,16 +249,84 @@ func (p *Provider) drive(ctx context.Context, owner, path string, body any) (res
 	if !errors.Is(err, loginRequired) || a.Token != old.Token || a.Cookies["refresh"] == "" {
 		return r, err
 	}
-	a.ExpiresAt = 0
-	renewed, e := p.Check(ctx, a)
+	renewed, e := p.renew(ctx, a, true)
 	if e != nil {
 		return r, e
-	}
-	if !p.Accounts.ReplaceIfCurrent(old, renewed) {
-		return r, loginRequired
 	}
 	if body != nil {
 		return r, engine.Permanent(errors.New("PikPak 已续登，请重试任务"))
 	}
 	return p.call(ctx, driveAPI+path, device, renewed.Token, c.Captcha, nil)
+}
+
+// Leave prevents new token rotations. Normal requests are still canceled by Core.
+func (p *Provider) Leave(wait time.Duration) func() {
+	if p == nil {
+		return func() {}
+	}
+	p.renewMu.Lock()
+	p.leaving = true
+	done, cancel := p.pending, p.stopRenew
+	p.renewMu.Unlock()
+	return func() {
+		if done == nil {
+			return
+		}
+		select {
+		case <-done:
+		case <-time.After(wait):
+			cancel()
+		}
+	}
+}
+
+// Check always probes the account, including when the advertised TTL is valid.
+func (p *Provider) Check(ctx context.Context, used account.Account) (account.Account, error) {
+	p.authMu.Lock()
+	defer p.authMu.Unlock()
+	if p.Accounts == nil {
+		return used, loginRequired
+	}
+	cur, ok := p.Accounts.Get(share.PikPak)
+	if !ok || cur.UID != used.UID || cur.Cookies["device"] != used.Cookies["device"] {
+		return used, errors.New("PikPak 账号已切换，请重新检查")
+	}
+	a := cur
+	for attempt := 0; attempt < 2; attempt++ {
+		next, err := p.renew(ctx, a, attempt > 0)
+		if err != nil {
+			if errors.Is(err, loginRequired) {
+				p.Accounts.SetExpired(a)
+				return a, account.ErrExpired
+			}
+			return a, err
+		}
+		a = next
+		me, err := p.call(ctx, "https://user.mypikpak.net/v1/user/me", a.Cookies["device"], a.Token, "", nil)
+		if errors.Is(err, loginRequired) {
+			if attempt == 0 && a.Token == cur.Token && a.Cookies["refresh"] != "" {
+				continue
+			}
+			p.Accounts.SetExpired(a)
+			return a, account.ErrExpired
+		}
+		if err != nil {
+			return a, err
+		}
+		if me.User == "" {
+			return a, invalid
+		}
+		if me.User != a.UID {
+			p.Accounts.SetExpired(a)
+			return a, account.ErrExpired
+		}
+		if latest, ok := p.Accounts.Get(share.PikPak); !ok || latest.Token != a.Token || latest.UID != a.UID {
+			return a, errors.New("PikPak 账号已切换，请重新检查")
+		}
+		if me.Name != "" {
+			a.Nickname = me.Name
+		}
+		return a, nil
+	}
+	return a, account.ErrExpired
 }
