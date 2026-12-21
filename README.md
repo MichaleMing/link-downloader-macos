@@ -1,19 +1,31 @@
 # 链接解析下载器 · macOS 版
 
+[English](README.en.md)　·　**Apple 芯片（M 系列）｜macOS 15 及以上｜[GPL-3.0](LICENSE)**
+
+粘贴 B 站 BV 号、抖音或 YouTube 链接，选择画质，下载整段视频或只截取需要的几十秒。也可以批量保存合集、导出评论，或从 PikPak 分享和磁力链接中挑选文件。
+
+### [⬇ 下载 Mac 安装包 · 2.9.2.1（DMG）](https://github.com/MichaleMing/link-downloader-macos/releases/download/v2.9.2.1/LinkDownloader-2.9.2.1-macOS-arm64.dmg)
+
+[最新版本与源码](https://github.com/MichaleMing/link-downloader-macos/releases/latest)　·　[快速开始](#快速开始)　·　[Mac 使用说明](使用说明-macOS.md)　·　[反馈问题](https://github.com/MichaleMing/link-downloader-macos/issues)
+
+打开 DMG，把「链接解析下载器」拖入「应用程序」。升级前请先退出旧版。本版采用本地签名，未经 Apple 公证，首次打开时 macOS 可能提示无法验证开发者。仅处理你有权保存的内容，画质和下载权限取决于平台及账号。
+
+![从粘贴链接、选择 1080p 到查看下载进度和文件的四步演示](docs/media/demo.gif)
+
+*演示使用 2.9.2.1 实际界面和离线示例数据。点击解析结果中的剪刀，可以指定起止时间。*
+
+## 版本与来源
+
 **2.9.2.1 更新**　修复断网重试和暂停续传时的分片处理。PikPak 在转存前估算空间、复查登录，退出时最多等待 4 秒保存正在续期的登录信息。Mac 更新可选 GitHub 或第三方镜像 gh-proxy.com，均按 GitHub 提供的 SHA-256 校验。校验通过后打开安装映像，拖到「应用程序」并选择替换。
 
 **2.9.2 更新**　可以粘贴或拖入二维码截图，直接输入 B 站 BV 号，选择图集中的图片，或把音频另存为 M4A。下载历史支持多选，保存位置会记住最近使用的 10 个目录。网盘任务可批量重试。Mac 版保留 PikPak 原画优先、可选临时转存和 BT 智能加速。
-
-把视频、图文、网盘分享和磁力链接一起粘贴到一个窗口，按需选择画质、集数或文件。你可以只保存一段视频、批量整理一个 UP 主的投稿，也可以把评论导出为表格，或把下载好的文件备份到 Google Drive。
-
-**适用环境**　Apple 芯片（arm64）· macOS 15 及以上 · [GPL-3.0](LICENSE)
 
 | 项目来源 | 作者与工作 |
 | --- | --- |
 | [原项目 v2.9.2](https://github.com/MoyerZhang-Claude/link-downloader/tree/v2.9.2) | [MoyerZhang-Claude](https://github.com/MoyerZhang-Claude) 开发了原版链接解析下载器，提供视频与图文解析、B 站批量下载、评论导出、网盘、Telegram、BT 下载和云盘备份等功能。 |
 | [macOS 独立适配版](docs/CHANGES.md) | [@MichaleMing](https://github.com/MichaleMing) 完成 Apple 芯片打包、系统交互、登录存储与网络适配，改进视频片段下载，新增 PikPak 分享下载和 BT 智能加速。 |
 
-[下载 Mac 安装包和对应源码](https://github.com/MichaleMing/link-downloader-macos/releases/latest)。首次使用可先看[从源码构建](#从源码构建)，已有应用可直接看[快速开始](#快速开始)。Windows 和 Android 用户请前往[原作者发布页](https://github.com/MoyerZhang-Claude/link-downloader/releases)。
+Windows 和 Android 用户请前往[原作者发布页](https://github.com/MoyerZhang-Claude/link-downloader/releases)。
 
 [Mac 使用说明](使用说明-macOS.md) · [逐文件改动清单](docs/CHANGES.md) · [上游说明文档](https://github.com/MoyerZhang-Claude/link-downloader/blob/v2.9.2/README.md)
 
