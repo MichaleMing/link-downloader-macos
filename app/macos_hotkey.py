@@ -1,79 +1,72 @@
-"""通过 macOS Carbon 注册桌面全局快捷键。"""
-import ctypes
+"""macOS Carbon 全局快捷键（兼容层）。
 
-OSType = ctypes.c_uint32
-EventRef = ctypes.c_void_p
-Handler = ctypes.CFUNCTYPE(ctypes.c_int32, EventRef, EventRef, ctypes.c_void_p)
-
-
-class EventType(ctypes.Structure):
-    _fields_ = [('eventClass', OSType), ('eventKind', ctypes.c_uint32)]
+统一实现在 app/hotkey.py（支持 Ctrl/Alt/Shift/Cmd 通用写法和多个快捷键独立登记）；
+本模块保留给旧调用方，`MacHotkey` 包装为同一套 Carbon 事件处理器。
+"""
+from .hotkey import _MacHotkey
 
 
-class HotkeyID(ctypes.Structure):
-    _fields_ = [('signature', OSType), ('id', ctypes.c_uint32)]
+class MacHotkey:
+    """兼容旧接口：activate 回调 + register(modifiers, vk) / unregister()。"""
+
+    def __init__(self, activate):
+        self._activate = activate
+        self._emitter = _ActivateEmitter(activate)
+        self._impl = _MacHotkey(self._emitter)
+        self._seq = ''
+
+    def register(self, modifiers, vk):
+        if not self._impl.ok:
+            return False
+        seq = _seq_for(modifiers, vk)
+        if not seq:
+            return False
+        if not self._impl.register(seq):
+            return False
+        self._seq = seq
+        return True
+
+    def unregister(self):
+        self._impl.unregister()
+        self._seq = ''
 
 
-def four_chars(value):
-    return int.from_bytes(value, 'big')
+class _ActivateEmitter:
+    """把旧式回调包装成 _MacHotkey 期望的 .activated.emit() 对象。"""
+
+    class _Signal:
+        def __init__(self, callback):
+            self._callback = callback
+
+        def emit(self):
+            self._callback()
+
+    def __init__(self, callback):
+        self.activated = self._Signal(callback)
 
 
-_ANSI = dict(zip(
+# 修饰键位（旧版 MacHotkey 接受的值）
+_MOD_BITS = {1 << 12: 'ctrl', 1 << 11: 'alt', 1 << 9: 'shift', 1 << 8: 'win'}
+_KEYS = dict(zip(
     'ASDFHGZXCVBQWERYT1234659780OUIPLJKNM',
     (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
      21, 22, 23, 25, 26, 28, 29, 31, 32, 34, 35, 37, 38, 40, 45, 46),
     strict=True,
 ))
-_FUNCTION_KEYS = (122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111)
-_MODIFIERS = {0x1: 1 << 11, 0x2: 1 << 12, 0x4: 1 << 9, 0x8: 1 << 8}
+_FKEYS = (122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111)
 
 
-class MacHotkey:
-    def __init__(self, activate):
-        carbon = ctypes.CDLL('/System/Library/Frameworks/Carbon.framework/Carbon')
-        carbon.GetApplicationEventTarget.argtypes = []
-        carbon.GetApplicationEventTarget.restype = EventRef
-        carbon.InstallEventHandler.argtypes = [
-            EventRef, Handler, ctypes.c_uint32, ctypes.POINTER(EventType), ctypes.c_void_p, ctypes.POINTER(EventRef)]
-        carbon.RegisterEventHotKey.argtypes = [
-            ctypes.c_uint32, ctypes.c_uint32, HotkeyID, EventRef, ctypes.c_uint32, ctypes.POINTER(EventRef)]
-        carbon.UnregisterEventHotKey.argtypes = [EventRef]
-        carbon.GetEventParameter.argtypes = [
-            EventRef, OSType, OSType, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
-        self.carbon = carbon
-        self.target = carbon.GetApplicationEventTarget()
-        self.activate = activate
-        self.identifier = HotkeyID(four_chars(b'Ldwn'), 1)
-        self.ref = EventRef()
-        self._handler = Handler(self._pressed)
-        self._handler_ref = EventRef()
-        pressed = EventType(four_chars(b'keyb'), 5)
-        status = carbon.InstallEventHandler(
-            self.target, self._handler, 1, ctypes.byref(pressed), None, ctypes.byref(self._handler_ref))
-        if status:
-            raise OSError(f'无法安装 macOS 快捷键处理程序（{status}）')
-
-    def _pressed(self, _next, event, _user_data):
-        hotkey = HotkeyID()
-        error = self.carbon.GetEventParameter(
-            event, four_chars(b'----'), four_chars(b'hkid'), None, ctypes.sizeof(hotkey), None, ctypes.byref(hotkey))
-        if error or (hotkey.signature, hotkey.id) != (self.identifier.signature, self.identifier.id):
-            return -9874
-        self.activate()
-        return 0
-
-    def register(self, modifiers, vk):
-        if 0x70 <= vk <= 0x7b:
-            key = _FUNCTION_KEYS[vk - 0x70]
-        else:
-            key = _ANSI.get(chr(vk))
-        if key is None:
-            return False
-        flags = sum(value for bit, value in _MODIFIERS.items() if modifiers & bit)
-        status = self.carbon.RegisterEventHotKey(key, flags, self.identifier, self.target, 0, ctypes.byref(self.ref))
-        return status == 0
-
-    def unregister(self):
-        if self.ref:
-            self.carbon.UnregisterEventHotKey(self.ref)
-            self.ref = EventRef()
+def _seq_for(modifiers, vk):
+    parts = [name for bit, name in _MOD_BITS.items() if modifiers & bit]
+    if 0x70 <= vk <= 0x7B:
+        key = f'F{vk - 0x70 + 1}'
+    else:
+        try:
+            key = chr(vk).upper()
+        except ValueError:
+            return ''
+        if key not in _KEYS:
+            return ''
+    if not parts:
+        return ''
+    return '+'.join(parts + [key])

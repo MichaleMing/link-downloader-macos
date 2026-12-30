@@ -71,4 +71,8 @@ def install(source):
 
 
 if __name__ == '__main__':
-    install(Path(sys.argv[1]))
+    if len(sys.argv) >= 3 and sys.argv[1] == '--verify-only':
+        verify(Path(sys.argv[2]))
+        print('IDENTITY_OK')
+    else:
+        install(Path(sys.argv[1]))

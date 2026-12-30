@@ -65,8 +65,14 @@ def checks(race=False, net=False, bare=False, no_ffmpeg=False):
         # -v：日志里写着每个测试的名字，卡住了看得出是哪一个，跳过的写着为什么。
         # PYTHONUTF8=0：和装好的软件一样用系统的编码，读写文字忘了写编码才会露馅（英文的 Windows 写不进中文，GitHub 上的就是）
         options = {'PYTHONUTF8': '0', **(env or have)}
-        if name == 'consistency' or (name == 'core_offline' and options.get('VD_FULL') and not no_ffmpeg):
-            options['VD_REQUIRED'] = ' '.join(REQUIRED[name])
+        # target-scope（无 Android Gradle / 发布说明）：VersionTest.test_version_code_grows 在 target 仓库刻意跳过，
+        # 排除这一条 Android 版本号必跑项；其余 consistency 必跑项和 Android 树存在时仍保持原严格要求。
+        android_tree = os.path.isfile(os.path.join(ROOT, 'android', 'app', 'build.gradle.kts'))
+        required = list(REQUIRED[name]) if name in REQUIRED else []
+        if name == 'consistency' and not android_tree:
+            required = [case for case in required if case != 'VersionTest.test_version_code_grows']
+        if required and (name == 'consistency' or (name == 'core_offline' and options.get('VD_FULL') and not no_ffmpeg)):
+            options['VD_REQUIRED'] = ' '.join(required)
         return [sys.executable, f'tools/test_{name}.py', '-v'], '.', options
 
     def go(*a, **env):
@@ -76,9 +82,10 @@ def checks(race=False, net=False, bare=False, no_ffmpeg=False):
         exe = os.path.join(ROOT, 'android', 'gradlew')
         return ([*([exe + '.bat'] if os.name == 'nt' else ['sh', exe]), *a, '--continue', '--no-daemon', '--console=plain'], 'android',
                 {'GRADLE_OPTS': '-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8', **java()})
-    return {
+    android_tree = os.path.isfile(os.path.join(ROOT, 'android', 'app', 'build.gradle.kts'))
+    d = {
         '两端一致性': test('consistency'),
-        '没用到的变量和拼错的名字': py('-m', 'pyflakes', 'app', 'tools', 'android/app/src/main/python', 'main.py'),
+        '没用到的变量和拼错的名字': py('-m', 'pyflakes', 'app', 'link_agent', 'tools', *( ['android/app/src/main/python'] if android_tree else []), 'main.py', 'agent_main.py'),
         '不该公开的东西': py('tools/no_leak.py'),
         'README 和使用文档': py('tools/check_readme.py', *['--net'] * net),
         '按钮名': py('tools/check_labels.py'),
@@ -88,13 +95,18 @@ def checks(race=False, net=False, bare=False, no_ffmpeg=False):
         '审计用例': test('audit_281'),
         '内核接口和自动退回': test('kernel'),
         '主窗口冒烟测试': test('gui_smoke'),
+        'AI 助手测试': test('agent'),
         'Go 格式': py('tools/check_gofmt.py'),
         'Go vet': go('vet'),
-        'Go vet（安卓）': go('vet', GOOS='android', GOARCH='arm64'),
         # -count=1：真的跑一遍，不拿上次的结果充数；-v：跳过了哪个、为什么，要这样才写出来
         'Go 测试': go('test', '-count=1', '-v', *['-race'] * race, **({'CGO_ENABLED': '1', 'CC': 'gcc'} if race else {})),
-        '安卓编译、代码检查、单元测试': gradle(':app:compileDebugKotlin', ':app:lintDebug', ':app:testDebugUnitTest', '--rerun'),
     }
+    if android_tree:
+        d.update({
+            'Go vet（安卓）': go('vet', GOOS='android', GOARCH='arm64'),
+            '安卓编译、代码检查、单元测试': gradle(':app:compileDebugKotlin', ':app:lintDebug', ':app:testDebugUnitTest', '--rerun'),
+        })
+    return d
 
 
 def java():
@@ -107,8 +119,11 @@ def java():
 
 
 def environment(more):
-    """代理去掉：测试用的是本机的假服务器，走代理就连不上了"""
+    """代理去掉：测试用的是本机的假服务器，走代理就连不上了。
+    临时文件夹写全名：GitHub 的 Windows 给的是短写法（C:\\Users\\RUNNER~1\\…），软件会换成全名，测试拿两种写法一比就对不上"""
     env = {k: v for k, v in os.environ.items() if not k.upper().endswith('_PROXY')}
+    if os.name == 'nt':
+        env['TEMP'] = env['TMP'] = os.path.realpath(tempfile.gettempdir())
     return {**env, 'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8', **more}
 
 

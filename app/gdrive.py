@@ -13,7 +13,6 @@
 """
 import base64
 import copy
-import ctypes
 from dataclasses import dataclass
 import hashlib
 import http.server
@@ -23,7 +22,6 @@ import mimetypes
 import os
 import re
 import secrets
-import sys
 import stat
 import threading
 import time
@@ -31,7 +29,7 @@ import urllib.parse
 import webbrowser
 
 from .config import DATA
-from . import secure_store, fsutil
+from . import fastdl, fsutil, secure_store
 from .secure_store import dpapi as _dpapi      # 2.5 及以前的令牌文件格式（Windows），读旧文件用
 
 DIR = os.path.join(DATA, 'gdrive')
@@ -172,20 +170,8 @@ def file_md5(path, cancelled=lambda: False):
 
 def to_recycle_bin(path):
     """移到回收站（可以恢复）；失败返回 False。"""
-    if sys.platform == 'darwin':
-        from PySide6.QtCore import QFile
-        return QFile(path).moveToTrash()
-    if os.name != 'nt':
-        return False
-
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [('hwnd', ctypes.c_void_p), ('wFunc', ctypes.c_uint), ('pFrom', ctypes.c_wchar_p),
-                    ('pTo', ctypes.c_wchar_p), ('fFlags', ctypes.c_uint16), ('fAnyOperationsAborted', ctypes.c_int),
-                    ('hNameMappings', ctypes.c_void_p), ('lpszProgressTitle', ctypes.c_wchar_p)]
-    # FO_DELETE=3；FOF_ALLOWUNDO|FOF_NOCONFIRMATION|FOF_SILENT|FOF_NOERRORUI
-    op = SHFILEOPSTRUCTW(None, 3, os.path.abspath(path) + '\0', None, 0x40 | 0x10 | 0x4 | 0x400, 0, None, None)
-    return ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0 and not os.path.exists(path)
-
+    from . import sysplat
+    return sysplat.trash_path(path)
 
 # ---------------------------------------------------------------- 登录
 def _write_token(token, email):
@@ -231,7 +217,7 @@ class Auth:
         head = blob[:4]
         try:
             if head in (secure_store.MAGIC, secure_store.MAGIC_PLAIN):
-                d = json.loads(secure_store.unprotect(blob))
+                d = json.loads(secure_store.unprotect(blob, TOKEN_PATH))
                 migrate = head == secure_store.MAGIC_PLAIN and secure_store.available()
             else:
                 try:
@@ -379,9 +365,7 @@ class Drive:
     def session(self):
         import requests
         s = requests.Session()
-        proxy = (self.get_proxy() or '').strip()
-        if proxy:
-            s.proxies = {'http': proxy, 'https': proxy}
+        fastdl.use_proxy(s, self.get_proxy())
         return s
 
     def _call(self, method, url, session=None, **kw):

@@ -1,5 +1,5 @@
 """各页面共用的小控件、图标和文件位置。"""
-from .platform_tools import reveal_path
+from .platform_tools import open_path, reveal_path
 import os
 import sys
 import weakref
@@ -14,15 +14,29 @@ from .theme import c
 COLUMN = 860        # 中间内容列的最大宽度
 
 
-def reveal_in_explorer(path):
-    reveal_path(path)
+def reveal_in_explorer(path, inside=False):
+    """在资源管理器里显示文件。inside：是文件夹就直接打开。已经不在了的，打开上面还在的那一层。"""
+    if not path:
+        return False
+    if os.path.isfile(path) or not inside and os.path.exists(path):
+        return reveal_path(path)
+    while path and not os.path.isdir(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+    if os.path.isdir(path):
+        return open_path(path)
+    return False
 
 
 def app_icon_path():
+    names = ('icon.icns', 'icon.ico', 'icon.png') if sys.platform == 'darwin' else ('icon.ico', 'icon.icns', 'icon.png')
     for base in (ROOT, getattr(sys, '_MEIPASS', ROOT)):
-        p = os.path.join(base, 'app', 'icon.ico')
-        if os.path.isfile(p):
-            return p
+        for name in names:
+            p = os.path.join(base, 'app', name)
+            if os.path.isfile(p):
+                return p
     return ''
 
 

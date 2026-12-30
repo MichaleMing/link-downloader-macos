@@ -1,0 +1,177 @@
+# 自动检查：推送到分支和 Pull Request 时运行（不联网解析真实网站）。
+# target 仓库为独立 macOS 适配仓库：保留 macOS / Linux 解析核心 / Go 引擎 / Windows 电脑版检查；
+# 完整 Android 工程不在本分支范围内，因此不再包含 Android 构建任务。
+name: 检查
+
+on:
+  push:
+    branches: [main, 'feat/macos-2.9.2.1-pr']
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 10 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: 电脑版（Windows，依赖装齐）
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: 校验并准备测试用的 FFmpeg 和 ffprobe
+        run: python -X utf8 tools/ci_ffmpeg.py
+      - name: 安装依赖
+        run: python -X utf8 -m pip install -c constraints.txt -r requirements.txt pyflakes==4.1.0
+      - name: 检查
+        run: python -X utf8 tools/release_check.py 两端一致性 没用到的变量和拼错的名字 核心离线测试 软件更新测试 审计用例 内核接口 主窗口冒烟测试 "AI 助手测试"
+
+  linux:
+    name: 解析核心（Linux，只装几样）
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      # 只装解析用的（requirements.txt 里锁的版本）；PySide6 这些没装，用到它们的测试会跳过
+      - name: 安装依赖
+        run: python -m pip install $(tr -d '\r' < requirements.txt | grep -oE '^(yt-dlp|curl_cffi|requests)[^ ]+')
+      - name: 语法检查
+        run: python -m compileall -q app link_agent tools main.py agent_main.py
+      - name: 检查
+        run: python -X utf8 tools/release_check.py --bare 两端一致性 核心离线测试 软件更新测试 审计用例 内核接口
+
+  go:
+    name: 网盘引擎（Go，${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            what: '"Go vet" "Go 测试"'
+          # 全部，测试加上竞争检查（几个线程抢着改同一份数据）。格式在哪边跑都一样，只在这边跑
+          - os: ubuntu-latest
+            what: go --race
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - name: 检查
+        run: python -X utf8 tools/release_check.py ${{ matrix.what }}
+
+  kernel:
+    name: 每周内核检查（${{ matrix.channel }}）
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [bundled, stable, nightly]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - name: 只换本次检查用的内核和配套脚本
+        run: |
+          python -m pip install $(tr -d '\r' < requirements.txt | grep -oE '^(yt-dlp|curl_cffi|requests)[^ ]+')
+          if [ "${{ matrix.channel }}" = stable ]; then
+            python -m pip install -U 'yt-dlp[default]'
+          elif [ "${{ matrix.channel }}" = nightly ]; then
+            python -m pip install -U --pre 'yt-dlp[default]'
+          fi
+          python -m yt_dlp --version
+      - name: 同一组补丁、直链、分片、片段、直播停止和离线测试
+        run: python -X utf8 tools/release_check.py --bare 内核接口 核心离线测试
+
+  macos:
+    name: macOS（Apple Silicon）
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - name: 安装依赖
+        run: python -X utf8 -m pip install -r requirements.txt pyflakes==4.1.0
+      - name: 安装测试用 FFmpeg（仅 PATH，不内置进应用）
+        run: |
+          brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+          ffmpeg -version | head -1
+          ffprobe -version | head -1
+      - name: 检查脚本语法与 Python 编译
+        run: |
+          bash -n tools/build_macos.sh
+          python -X utf8 -m compileall -q app link_agent tools tests main.py agent_main.py
+          python -X utf8 -m pyflakes app link_agent tools main.py agent_main.py
+      - name: 检查 macOS 适配与平台回归测试
+        env:
+          QT_QPA_PLATFORM: offscreen
+          VD_TEST_SANDBOX: '1'
+        run: |
+          python -X utf8 -m unittest discover -s tests -p 'test_macos.py' -v
+          python -X utf8 -m unittest discover -s tests -p 'test_platform_align.py' -v
+      - name: 准备内嵌媒体组件（FFmpeg/FFprobe 9.1、Deno 2.7.6）
+        run: |
+          python -X utf8 tools/fetch_macos_media.py --output build/macos-media --cache-dir "$HOME/.cache/linkdownloader-media"
+          python -X utf8 tools/fetch_macos_media.py --verify-only build/macos-media
+      - name: 编译网盘引擎并打包 macOS 应用（内嵌 FFmpeg/FFprobe/Deno）
+        run: |
+          python -X utf8 -m pip install -r requirements.txt
+          export LINKDOWNLOADER_MEDIA_DIR="$PWD/build/macos-media"
+          bash tools/build_macos.sh --noconfirm --clean
+          APP="dist/链接解析下载器.app"
+          test -x "$APP/Contents/MacOS/LinkDownloader"
+          test -x "$APP/Contents/MacOS/LinkDownloaderMCP"
+          for media in "ffmpeg/ffmpeg" "ffmpeg/ffprobe" "runtime/deno"; do
+            test -x "$APP/Contents/Frameworks/$media"
+          done
+          for bin in "$APP/Contents/Frameworks/ffmpeg/ffmpeg" "$APP/Contents/Frameworks/ffmpeg/ffprobe" "$APP/Contents/Frameworks/runtime/deno"; do
+            file "$bin" | grep 'arm64' >/dev/null
+          done
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+          "$APP/Contents/Frameworks/ffmpeg/ffmpeg" -hide_banner -version | sed -n '1p'
+          "$APP/Contents/Frameworks/ffmpeg/ffmpeg" -hide_banner -filters 2>/dev/null > build/ffmpeg-filters.txt
+          grep -E '^ [.A-Z]+ +ass ' build/ffmpeg-filters.txt
+          "$APP/Contents/Frameworks/ffmpeg/ffprobe" -hide_banner -version | sed -n '1p'
+          "$APP/Contents/Frameworks/runtime/deno" --version | sed -n '1p'
+          python -X utf8 tools/install_macos.py --verify-only "$APP"
+      - name: 生成可下载的 macOS 构建产物
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent "dist/链接解析下载器.app" "dist/LinkDownloader-macOS-arm64.zip"
+          ls -lh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LinkDownloader-macOS-arm64
+          path: dist/LinkDownloader-macOS-arm64.zip
+          if-no-files-found: error
+      - name: 检查共用核心与审计用例
+        env:
+          QT_QPA_PLATFORM: offscreen
+          VD_TEST_SANDBOX: '1'
+        run: python -X utf8 tools/release_check.py --no-ffmpeg 两端一致性 没用到的变量和拼错的名字 按钮名 核心离线测试 软件更新测试 审计用例 内核接口 "AI 助手测试" "主窗口冒烟测试"

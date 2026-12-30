@@ -13,7 +13,6 @@
 4. 用完立即关闭浏览器；浏览器进程在软件的 Job 里（proc_job.py），软件怎么退出它都会被结束。
 """
 import sys
-import signal
 import logging
 import json
 import os
@@ -21,6 +20,7 @@ import subprocess
 import threading
 import time
 
+from . import sysplat
 from .config import DATA
 
 PROFILE_DIR = os.path.join(DATA, 'browser')
@@ -55,6 +55,23 @@ def _app_path(exe):
     return None
 
 
+def _installed_mac():
+    """macOS：/Applications 和 ~/Applications 里的 Chromium 系浏览器（Edge / Chrome / Brave 优先）。"""
+    apps = (
+        ('Edge', 'Microsoft Edge', 'Microsoft Edge'),
+        ('Chrome', 'Google Chrome', 'Google Chrome'),
+        ('Brave', 'Brave Browser', 'Brave Browser'),
+    )
+    out = []
+    for name, app, binary in apps:
+        for root in (os.path.expanduser('~/Applications'), '/Applications'):
+            path = os.path.join(root, f'{app}.app', 'Contents', 'MacOS', binary)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                out.append((name, path))
+                break
+    return out
+
+
 _prefer = ''                # 设置 → 网络与登录 里选的浏览器（空 = 自动，按 _KNOWN 的顺序）
 
 
@@ -65,15 +82,8 @@ def prefer(name):
 
 def installed():
     """电脑上装了哪些：[(名字, 路径)]，优先的在前面。"""
-    if sys.platform == 'darwin':
-        out = []
-        for bundle, label in (('Google Chrome', 'Chrome'), ('Microsoft Edge', 'Edge'), ('Brave Browser', 'Brave')):
-            for root in ('/Applications', os.path.expanduser('~/Applications')):
-                path = os.path.join(root, f'{bundle}.app', 'Contents', 'MacOS', bundle)
-                if os.access(path, os.X_OK):
-                    out.append((label, path))
-                    break
-        return out
+    if sysplat.IS_MAC:
+        return _installed_mac()
     env = os.environ.get
     roots = [env('ProgramFiles(x86)'), env('ProgramFiles'), env('LOCALAPPDATA')]
     out = []
@@ -96,7 +106,7 @@ def find_browser(name=''):
 
 
 def available():
-    return (os.name == 'nt' or sys.platform == 'darwin') and bool(find_browser()[0])
+    return (sysplat.IS_WIN or sysplat.IS_MAC) and bool(find_browser()[0])
 
 
 def owner():
@@ -246,8 +256,8 @@ class Browser:
             args += ['--headless=new', '--disable-gpu', '--mute-audio']
         args += [*extra, url]
         # 这个进程在软件的 Job 里：软件退出（包括崩溃）时它跟着结束，不会留下开着调试端口的浏览器
-        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, start_new_session=sys.platform == "darwin", creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        from .stdio import quiet_popen
+        self.proc = quiet_popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             self.cdp = Cdp(self._wait_ws())
         except Exception as fallback:
@@ -315,8 +325,7 @@ class Browser:
             if sys.platform == 'darwin':
                 _stop_macos_browser(self.proc, timeout=1)
             else:
-                subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)], capture_output=True,
-                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                _kill_pid(self.proc.pid, force=True)
         try:
             os.remove(self._port_file)
         except OSError:
@@ -329,6 +338,8 @@ class Browser:
 # 这样打开的浏览器会锁住自己的 Cookie 数据库，开着的时候读不了：等用户登录好、关掉窗口（或者点「完成」由软件替他关），
 # 再像平时刷新登录那样在后台无界面地启动一下、通过调试端口读出 Cookie（那时没有网页要打开，不影响登录）。
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+
 
 
 _plain_proc = None
@@ -361,6 +372,7 @@ def _request_macos_quit(pid):
 def _stop_macos_browser(proc, timeout):
     if proc is None or proc.poll() is not None:
         return
+    import signal
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(timeout=timeout)
@@ -374,11 +386,27 @@ def _stop_macos_browser(proc, timeout):
         pass
 
 
+def _kill_pid(pid, force=False):
+    """结束浏览器进程。force=False：像点 × 一样正常关闭；True：强制结束，连它启动的子进程一起。"""
+    if sysplat.IS_WIN:
+        cmd = ['taskkill', '/F', '/T', '/PID', str(pid)] if force else ['taskkill', '/PID', str(pid)]
+        subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW)
+        return
+    if force:
+        sysplat.kill_tree(pid)
+        return
+    import signal
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
 def profile_processes():
-    if sys.platform == 'darwin':
-        return [(_plain_proc.pid, True)] if _plain_proc is not None and _plain_proc.poll() is None else []
     """用我们的配置目录（profile_dir，几个浏览器的开头都一样）运行着的浏览器进程：[(进程号, 是不是主进程)]。
     后台打开网页用的（webpage.py，browser-page-…）不算：它没有窗口，自己会关。"""
+    if sysplat.IS_MAC:
+        return _profile_processes_mac()
     needle = PROFILE_DIR.replace("'", "''")
     names = ' OR '.join(f"Name='{k[1]}'" for k in _KNOWN)
     ps = (f"Get-CimInstance Win32_Process -Filter \"{names}\" | "
@@ -398,6 +426,29 @@ def profile_processes():
     return rows
 
 
+def _profile_processes_mac():
+    """macOS 用 pgrep -f 找命令行里带着这个配置目录的进程（浏览器主进程一定带着 --user-data-dir）。"""
+    try:
+        out = subprocess.run(['pgrep', '-f', PROFILE_DIR], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.split('\n'):
+        line = line.strip()
+        if not line.isdigit():
+            continue
+        pid = int(line)
+        try:
+            cmd = subprocess.run(['ps', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True,
+                                 timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if PROFILE_DIR not in cmd or f'{PROFILE_DIR}-page-' in cmd:
+            continue
+        rows.append((pid, '--type=' not in cmd))
+    return rows
+
+
 def open_plain(url, name=''):
     """用普通方式（没有调试端口、没有自动化标记）在软件自己的配置里打开一个浏览器窗口。"""
     exe, name = find_browser(name)
@@ -406,10 +457,10 @@ def open_plain(url, name=''):
     close_window()                      # 一个配置目录同一时间只能有一个浏览器：先关掉嗅探 / 刷新开着的
     if profile_processes():
         close_plain()
+    from .stdio import quiet_popen
     global _plain_proc
-    _plain_proc = subprocess.Popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
-                      '--disable-background-mode', url],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=sys.platform == "darwin")
+    _plain_proc = quiet_popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
+                               '--disable-background-mode', url], start_new_session=sys.platform == 'darwin')
 
 
 def plain_open():
@@ -419,26 +470,16 @@ def plain_open():
 
 def close_plain(timeout=10):
     """关掉登录用的浏览器：先像点窗口的 × 一样正常关闭（这样 Cookie 会写回磁盘），关不掉再强制结束。"""
-    if sys.platform == 'darwin':
-        proc = _plain_proc
-        if proc is not None and proc.poll() is None and _request_macos_quit(proc.pid):
-            try:
-                proc.wait(timeout=timeout)
-                return
-            except subprocess.TimeoutExpired:
-                pass
-        _stop_macos_browser(proc, timeout=1)
-        return
     procs = profile_processes()
     for pid, main in procs:
         if main:
-            subprocess.run(['taskkill', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+            _kill_pid(pid)
     t0 = time.monotonic()
     while procs and time.monotonic() - t0 < timeout:
         time.sleep(0.5)
         procs = profile_processes()
     for pid, _main in procs:
-        subprocess.run(['taskkill', '/F', '/T', '/PID', str(pid)], capture_output=True, creationflags=_NO_WINDOW)
+        _kill_pid(pid, force=True)
     if procs:
         time.sleep(1)
 
